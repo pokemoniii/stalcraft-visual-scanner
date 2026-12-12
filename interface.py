@@ -38,6 +38,7 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
@@ -51,6 +52,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QProgressBar,
+    QProgressDialog,
     QPushButton,
     QScrollArea,
     QSizePolicy,
@@ -65,6 +67,7 @@ from PySide6.QtWidgets import (
 )
 
 from config import (
+    APP_VERSION,
     MODELS_DIR,
     AppConfig,
     ArtifactRegistry,
@@ -79,6 +82,12 @@ from detector import VisualScannerEngine
 from radar import RadarWidget
 from screen_capture import ScreenCapture
 from training import AddArtifactDialog, TrainingStudioDialog
+from updater import (
+    ReleaseInfo,
+    apply_update_and_restart,
+    check_for_update,
+    download_update,
+)
 
 logger = setup_logging("stalcraft_scanner.interface")
 
@@ -241,6 +250,18 @@ QPushButton#amberBtn {
 QPushButton#amberBtn:hover {
     background-color: #92400e;
     border-color: #fbbf24;
+}
+
+QPushButton#updateReadyBtn {
+    background-color: #064e3b;
+    border: 1px solid #22c55e;
+    color: #ecfdf5;
+    padding: 6px 12px;
+}
+
+QPushButton#updateReadyBtn:hover {
+    background-color: #047857;
+    border-color: #38bdf8;
 }
 
 QCheckBox {
@@ -625,6 +646,77 @@ class ScannerWorker(QThread):
 
 
 # ---------------------------------------------------------------------------
+# Background Auto-Updater Workers
+# ---------------------------------------------------------------------------
+
+
+class UpdateCheckWorker(QThread):
+    """Checks GitHub Releases in the background without blocking the GUI."""
+
+    update_found = Signal(object)  # ReleaseInfo
+    no_update = Signal()
+    check_failed = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+
+    def run(self) -> None:
+        try:
+            release = check_for_update()
+            if release is not None:
+                self.update_found.emit(release)
+            else:
+                self.no_update.emit()
+        except Exception as exc:
+            logger.warning("Ошибка проверки обновлений: %s", exc)
+            self.check_failed.emit(str(exc))
+
+
+class UpdateDownloadWorker(QThread):
+    """Downloads a ReleaseInfo `.exe` in chunks with progress and cancellation."""
+
+    progress = Signal(int, int)  # downloaded_bytes, total_bytes
+    download_finished = Signal(str)  # path to downloaded .new file
+    download_failed = Signal(str)
+    download_cancelled = Signal()
+
+    def __init__(
+        self,
+        release: ReleaseInfo,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._release = release
+        self._cancel_event = threading.Event()
+
+    def cancel(self) -> None:
+        self._cancel_event.set()
+
+    def run(self) -> None:
+        try:
+            def _on_progress(downloaded: int, total: int) -> None:
+                self.progress.emit(int(downloaded), int(total))
+
+            new_path = download_update(
+                self._release,
+                progress_callback=_on_progress,
+                cancel_event=self._cancel_event,
+            )
+            if self._cancel_event.is_set():
+                self.download_cancelled.emit()
+                return
+            self.download_finished.emit(str(new_path))
+        except InterruptedError:
+            self.download_cancelled.emit()
+        except Exception as exc:
+            if self._cancel_event.is_set():
+                self.download_cancelled.emit()
+            else:
+                logger.error("Ошибка загрузки обновления: %s", exc)
+                self.download_failed.emit(str(exc))
+
+
+# ---------------------------------------------------------------------------
 # Transparent Click-Through Game Overlay Window
 # ---------------------------------------------------------------------------
 
@@ -887,6 +979,11 @@ class MainWindow(QMainWindow):
         self.registry = ArtifactRegistry()
         self._worker: ScannerWorker | None = None
         self._training_dialog: TrainingStudioDialog | None = None
+        self._update_check_worker: UpdateCheckWorker | None = None
+        self._update_download_worker: UpdateDownloadWorker | None = None
+        self._update_progress_dialog: QProgressDialog | None = None
+        self._available_release: ReleaseInfo | None = None
+        self._manual_update_check: bool = False
         self.overlay_window = OverlayWindow(artifact_registry=self.registry)
         self._last_frame_shape: tuple[int, int] = (1280, 720)
         self._is_running: bool = False
@@ -907,6 +1004,13 @@ class MainWindow(QMainWindow):
         self._stats_timer.timeout.connect(self._update_system_stats)
         self._stats_timer.start()
         self._update_system_stats()
+
+        # Silent background update check 1.5s after launch
+        self._update_check_timer = QTimer(self)
+        self._update_check_timer.setSingleShot(True)
+        self._update_check_timer.setInterval(1500)
+        self._update_check_timer.timeout.connect(self._start_silent_update_check)
+        self._update_check_timer.start()
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -960,7 +1064,7 @@ class MainWindow(QMainWindow):
 
         title_col = QVBoxLayout()
         title_col.setSpacing(1)
-        title_lbl = QLabel("STALCRAFT X VISUAL SCANNER")
+        title_lbl = QLabel(f"STALCRAFT X VISUAL SCANNER  v{APP_VERSION}")
         title_lbl.setObjectName("appTitle")
         sub_lbl = QLabel("Анализатор видимого экрана в реальном времени • YOLOv8n + OpenCV + CUDA")
         sub_lbl.setObjectName("appSubtitle")
@@ -980,6 +1084,13 @@ class MainWindow(QMainWindow):
 
         for widget in (self.fps_label, self.latency_label, self.counts_label):
             layout.addWidget(widget)
+
+        self.update_btn = QPushButton("Проверить обновления")
+        self.update_btn.setToolTip(
+            f"Текущая версия: v{APP_VERSION}. Проверить наличие новой версии на GitHub Releases."
+        )
+        self.update_btn.clicked.connect(self._on_update_button_clicked)
+        layout.addWidget(self.update_btn)
 
         return bar
 
@@ -1709,6 +1820,201 @@ class MainWindow(QMainWindow):
         )
 
     # ------------------------------------------------------------------
+    # Auto-Updater Flow
+    # ------------------------------------------------------------------
+
+    def _start_silent_update_check(self) -> None:
+        self._start_update_check(manual=False)
+
+    def _start_update_check(self, manual: bool) -> None:
+        if self._update_check_worker is not None and self._update_check_worker.isRunning():
+            return
+        self._manual_update_check = manual
+        if manual:
+            self.update_btn.setEnabled(False)
+            self.update_btn.setText("Проверка...")
+            self.status_bar.showMessage("Проверка обновлений на GitHub...")
+
+        worker = UpdateCheckWorker(parent=self)
+        worker.update_found.connect(self._on_update_found)
+        worker.no_update.connect(self._on_no_update)
+        worker.check_failed.connect(self._on_update_check_failed)
+        self._update_check_worker = worker
+        worker.start()
+
+    def _on_update_found(self, release: Any) -> None:
+        if not isinstance(release, ReleaseInfo):
+            return
+        self._available_release = release
+        self.update_btn.setEnabled(True)
+        self.update_btn.setText(f"Обновить до v{release.version}")
+        self.update_btn.setObjectName("updateReadyBtn")
+        self._repolish(self.update_btn)
+        self.status_bar.showMessage(
+            f"Доступно обновление v{release.version} — нажмите «Обновить до v{release.version}»"
+        )
+        if self._manual_update_check:
+            self._manual_update_check = False
+            self._prompt_and_install_update(release)
+
+    def _on_no_update(self) -> None:
+        self.update_btn.setEnabled(True)
+        if self._available_release is None:
+            self.update_btn.setText("Проверить обновления")
+        if self._manual_update_check:
+            self._manual_update_check = False
+            self.status_bar.showMessage(f"Установлена актуальная версия v{APP_VERSION}")
+            QMessageBox.information(
+                self,
+                "Обновления",
+                f"У вас установлена последняя версия: v{APP_VERSION}.",
+            )
+
+    def _on_update_check_failed(self, error_msg: str) -> None:
+        self.update_btn.setEnabled(True)
+        if self._available_release is None:
+            self.update_btn.setText("Проверить обновления")
+        if self._manual_update_check:
+            self._manual_update_check = False
+            self.status_bar.showMessage("Не удалось проверить обновления")
+            QMessageBox.warning(
+                self,
+                "Ошибка проверки обновлений",
+                f"Не удалось получить данные о релизах GitHub:\n{error_msg}",
+            )
+
+    def _on_update_button_clicked(self) -> None:
+        if self._update_download_worker is not None and self._update_download_worker.isRunning():
+            return
+        if self._available_release is not None:
+            self._prompt_and_install_update(self._available_release)
+        else:
+            self._start_update_check(manual=True)
+
+    def _prompt_and_install_update(self, release: ReleaseInfo) -> None:
+        size_mb = (
+            f"{release.size_bytes / (1024.0 * 1024.0):.1f} МБ"
+            if release.size_bytes > 0
+            else "размер неизвестен"
+        )
+        notes_preview = release.release_notes[:400].strip()
+        notes_block = f"\n\nИзменения:\n{notes_preview}" if notes_preview else ""
+
+        if not getattr(sys, "frozen", False):
+            QMessageBox.information(
+                self,
+                f"Доступна версия v{release.version}",
+                f"Найдена новая версия STALCRAFT X VISUAL SCANNER: v{release.version} ({size_mb})."
+                f"{notes_block}\n\n"
+                "Автоматическая замена файла работает в собранной .exe версии программы.\n"
+                "Для запуска из исходников обновите код через git pull.",
+            )
+            return
+
+        answer = QMessageBox.question(
+            self,
+            f"Обновление до v{release.version}",
+            f"Доступна новая версия v{release.version} ({size_mb})."
+            f"{notes_block}\n\n"
+            "Скачать обновление, автоматически заменить текущий .exe (без лишних копий) и перезапустить программу?",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+
+        # Stop scanning and overlay before downloading/restarting
+        self.stop_scanning()
+
+        progress = QProgressDialog(
+            f"Загрузка обновления v{release.version}...",
+            "Отмена",
+            0,
+            100,
+            self,
+        )
+        progress.setWindowTitle("Загрузка обновления")
+        progress.setWindowModality(Qt.WindowModality.ApplicationModal)
+        progress.setAutoClose(False)
+        progress.setAutoReset(False)
+        progress.setMinimumDuration(0)
+        progress.setValue(0)
+        self._update_progress_dialog = progress
+
+        dl_worker = UpdateDownloadWorker(release, parent=self)
+        dl_worker.progress.connect(self._on_update_download_progress)
+        dl_worker.download_finished.connect(self._on_update_download_finished)
+        dl_worker.download_failed.connect(self._on_update_download_failed)
+        dl_worker.download_cancelled.connect(self._on_update_download_cancelled)
+        progress.canceled.connect(dl_worker.cancel)
+
+        self._update_download_worker = dl_worker
+        self.update_btn.setEnabled(False)
+        self.status_bar.showMessage(f"Загрузка обновления v{release.version}...")
+        progress.show()
+        dl_worker.start()
+
+    def _on_update_download_progress(self, downloaded: int, total: int) -> None:
+        dlg = self._update_progress_dialog
+        if dlg is None:
+            return
+        dl_mb = downloaded / (1024.0 * 1024.0)
+        if total > 0:
+            tot_mb = total / (1024.0 * 1024.0)
+            pct = max(0, min(100, int(round((downloaded / float(total)) * 100.0))))
+            dlg.setValue(pct)
+            dlg.setLabelText(
+                f"Загрузка обновления: {dl_mb:.1f} / {tot_mb:.1f} МБ ({pct}%)"
+            )
+        else:
+            dlg.setRange(0, 0)
+            dlg.setLabelText(f"Загрузка обновления: {dl_mb:.1f} МБ...")
+
+    def _close_update_progress_dialog(self) -> None:
+        if self._update_progress_dialog is not None:
+            try:
+                self._update_progress_dialog.close()
+            except Exception:
+                pass
+            self._update_progress_dialog = None
+
+    def _on_update_download_finished(self, new_exe_path: str) -> None:
+        self._close_update_progress_dialog()
+        self.update_btn.setEnabled(True)
+        self.status_bar.showMessage("Применение обновления и перезапуск...")
+
+        try:
+            self.config.save()
+        except Exception:
+            pass
+
+        started = apply_update_and_restart(Path(new_exe_path))
+        if started:
+            app = QApplication.instance()
+            if app is not None:
+                app.quit()
+        else:
+            QMessageBox.warning(
+                self,
+                "Ошибка обновления",
+                "Не удалось запустить процесс замены .exe. Подробности записаны в logs/scanner.log.",
+            )
+
+    def _on_update_download_failed(self, error_msg: str) -> None:
+        self._close_update_progress_dialog()
+        self.update_btn.setEnabled(True)
+        self.status_bar.showMessage("Ошибка загрузки обновления")
+        QMessageBox.critical(
+            self,
+            "Ошибка загрузки обновления",
+            f"Не удалось скачать обновление:\n{error_msg}",
+        )
+
+    def _on_update_download_cancelled(self) -> None:
+        self._close_update_progress_dialog()
+        self.update_btn.setEnabled(True)
+        self.status_bar.showMessage("Загрузка обновления отменена")
+
+    # ------------------------------------------------------------------
     # Lifecycle & Cleanup
     # ------------------------------------------------------------------
 
@@ -1722,6 +2028,13 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
         self._stats_timer.stop()
+        self._update_check_timer.stop()
+        if self._update_download_worker is not None and self._update_download_worker.isRunning():
+            self._update_download_worker.cancel()
+            self._update_download_worker.wait(3000)
+        if self._update_check_worker is not None and self._update_check_worker.isRunning():
+            self._update_check_worker.wait(2000)
+        self._close_update_progress_dialog()
         if self._training_dialog is not None:
             try:
                 self._training_dialog.close()

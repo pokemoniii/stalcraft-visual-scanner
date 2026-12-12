@@ -719,5 +719,90 @@ class TestCLIAndOffscreenGUI(unittest.TestCase):
         self.assertIn("OFFSCREEN_GUI_OK", proc.stdout)
 
 
+# ---------------------------------------------------------------------------
+# 10. Auto-Updater Tests
+# ---------------------------------------------------------------------------
+
+
+class TestUpdater(unittest.TestCase):
+    def test_parse_version_and_is_newer_version(self) -> None:
+        from updater import is_newer_version, parse_version
+
+        self.assertEqual(parse_version("v1.0.6"), (1, 0, 6))
+        self.assertEqual(parse_version("1.2.10"), (1, 2, 10))
+        self.assertEqual(parse_version("v2.0-beta"), (2, 0))
+
+        self.assertTrue(is_newer_version("v1.0.7", "1.0.6"))
+        self.assertTrue(is_newer_version("v1.1", "1.0.9"))
+        self.assertFalse(is_newer_version("v1.0.6", "1.0.6"))
+        self.assertFalse(is_newer_version("v1.0.5", "1.0.6"))
+
+    def test_cleanup_update_artifacts(self) -> None:
+        from updater import cleanup_update_artifacts
+
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "app"
+            temp = Path(tmp) / "temp"
+            base.mkdir()
+            temp.mkdir()
+
+            part_file = base / "STALCRAFT_Visual_Scanner.exe.part"
+            new_file = base / "STALCRAFT_Visual_Scanner.exe.new"
+            legacy_file = base / "STALCRAFT_Visual_Scanner_update_1.exe.tmp"
+            keep_file = base / "STALCRAFT_Visual_Scanner.exe"
+            cmd_file = temp / "sc_updater_12345.cmd"
+
+            for f in (part_file, new_file, legacy_file, keep_file, cmd_file):
+                f.write_bytes(b"test")
+
+            cleanup_update_artifacts(base_dir=base, temp_dir=temp)
+
+            self.assertFalse(part_file.exists())
+            self.assertFalse(new_file.exists())
+            self.assertFalse(legacy_file.exists())
+            self.assertFalse(cmd_file.exists())
+            self.assertTrue(keep_file.exists())
+
+    def test_check_for_update_mocked(self) -> None:
+        import json
+        from updater import ReleaseInfo, check_for_update
+
+        payload = json.dumps(
+            {
+                "tag_name": "v1.0.9",
+                "body": "Bug fixes and improvements",
+                "assets": [
+                    {
+                        "name": "STALCRAFT_Visual_Scanner.exe",
+                        "browser_download_url": "https://example.invalid/STALCRAFT_Visual_Scanner.exe",
+                        "size": 400_000_000,
+                    }
+                ],
+            }
+        ).encode("utf-8")
+
+        class FakeResponse:
+            def read(self) -> bytes:
+                return payload
+
+            def __enter__(self) -> "FakeResponse":
+                return self
+
+            def __exit__(self, exc_type: Any, exc_val: Any, exc_tb: Any) -> None:
+                pass
+
+        with patch("updater.urllib.request.urlopen", return_value=FakeResponse()):
+            rel = check_for_update(current_version="1.0.6")
+            self.assertIsInstance(rel, ReleaseInfo)
+            assert rel is not None
+            self.assertEqual(rel.tag_name, "v1.0.9")
+            self.assertEqual(rel.version, "1.0.9")
+            self.assertEqual(rel.size_bytes, 400_000_000)
+
+            # Up-to-date should return None
+            none_rel = check_for_update(current_version="1.0.9")
+            self.assertIsNone(none_rel)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

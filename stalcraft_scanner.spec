@@ -37,6 +37,7 @@ hiddenimports = [
     "radar",
     "training",
     "interface",
+    "updater",
     # Core CV / GUI / System dependencies
     "PySide6.QtCore",
     "PySide6.QtGui",

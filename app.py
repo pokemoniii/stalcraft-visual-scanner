@@ -137,6 +137,7 @@ def run_environment_check(logger: logging.Logger) -> int:
         "enemy_detector",
         "artifact_detector",
         "radar",
+        "updater",
         "training",
         "interface",
     ]
@@ -225,6 +226,13 @@ def main(argv: list[str] | None = None) -> int:
     _configure_console_utf8()
     ensure_directories()
     logger = setup_logging("stalcraft_scanner")
+
+    try:
+        from updater import cleanup_update_artifacts
+
+        cleanup_update_artifacts()
+    except Exception as exc:
+        logger.debug("Cleanup of update artifacts skipped: %s", exc)
 
     parser = build_arg_parser()
     args = parser.parse_args(argv)

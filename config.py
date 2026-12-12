@@ -22,8 +22,11 @@ from typing import Any
 import numpy as np
 
 # ---------------------------------------------------------------------------
-# Directory & File Paths
+# Application Metadata & Directory Paths
 # ---------------------------------------------------------------------------
+
+APP_VERSION: str = "1.0.6"
+GITHUB_REPO: str = "pokemoniii/stalcraft-visual-scanner"
 
 if getattr(sys, "frozen", False):
     BASE_DIR: Path = Path(sys.executable).resolve().parent
