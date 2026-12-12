@@ -45,6 +45,7 @@ try:
         ensure_directories,
         setup_logging,
     )
+    from detector import YOLOModelWrapper
     from screen_capture import ScreenCapture
 except ImportError:
     from .config import (
@@ -55,6 +56,7 @@ except ImportError:
         ensure_directories,
         setup_logging,
     )
+    from .detector import YOLOModelWrapper
     from .screen_capture import ScreenCapture
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QThread, QTimer, Signal
@@ -590,6 +592,51 @@ class ModelTrainer:
         except Exception:
             pass
 
+    def resolve_base_model(self, base_model: str = "yolov8n.pt") -> str:
+        """Resolve base model weights locally before Ultralytics attempts any download.
+
+        Cleans up corrupt/partial (<1 MB) yolov8n.pt files that cause HTTP 416 errors,
+        prefers local MODELS_DIR / yolov8n.pt, and extracts bundled weights from
+        sys._MEIPASS in frozen PyInstaller builds.
+        """
+        YOLOModelWrapper._cleanup_corrupt_yolov8n()
+
+        # Also clean up corrupt yolov8n.pt in custom self.models_dir if different from MODELS_DIR
+        custom_nano = self.models_dir / "yolov8n.pt"
+        try:
+            if (
+                custom_nano.is_file()
+                and custom_nano.stat().st_size < YOLOModelWrapper.MIN_VALID_YOLOV8N_BYTES
+            ):
+                logger.warning(
+                    "Удаление повреждённого/неполного файла весов (%d байт): %s",
+                    custom_nano.stat().st_size,
+                    custom_nano,
+                )
+                custom_nano.unlink(missing_ok=True)
+        except OSError as exc:
+            logger.warning("Не удалось удалить повреждённый файл %s: %s", custom_nano, exc)
+
+        req = str(base_model or "yolov8n.pt").strip() or "yolov8n.pt"
+        if req.lower() == "yolov8n.pt":
+            if YOLOModelWrapper._is_valid_yolov8n_file(custom_nano):
+                return str(custom_nano.resolve())
+            local_nano = MODELS_DIR / "yolov8n.pt"
+            if YOLOModelWrapper._is_valid_yolov8n_file(local_nano):
+                return str(local_nano.resolve())
+            bundled = YOLOModelWrapper._ensure_bundled_yolov8n()
+            if bundled is not None:
+                return str(bundled.resolve())
+            return req
+
+        req_path = Path(req)
+        if req_path.is_file():
+            return str(req_path.resolve())
+        in_models = self.models_dir / req
+        if in_models.is_file():
+            return str(in_models.resolve())
+        return req
+
     def train(
         self,
         data_yaml: Path | str,
@@ -612,7 +659,7 @@ class ModelTrainer:
         safe_batch = max(2, min(8, int(batch)))
         safe_epochs = max(1, int(epochs))
         safe_imgsz = max(320, int(imgsz))
-        safe_workers = max(0, int(workers))
+        safe_workers = 0 if getattr(sys, "frozen", False) else max(0, int(workers))
         clean_name = _sanitize_slug(
             model_name.removesuffix(".pt"), fallback="stalcraft_yolov8n"
         )
@@ -627,6 +674,8 @@ class ModelTrainer:
                 "Не установлены зависимости torch / ultralytics. "
                 "Установите их согласно README.md."
             ) from exc
+
+        resolved_base_model = self.resolve_base_model(base_model)
 
         cuda_available = torch.cuda.is_available()
         if device == "auto":
@@ -647,15 +696,15 @@ class ModelTrainer:
             progress_callback(
                 0,
                 safe_epochs,
-                f"Инициализация {base_model} | device={dev_label}, batch={safe_batch}, "
+                f"Инициализация {resolved_base_model} | device={dev_label}, batch={safe_batch}, "
                 f"imgsz={safe_imgsz}, workers={safe_workers}, amp={use_amp}, cache=False",
             )
 
-        runs_project = self.models_dir / "_runs"
+        runs_project = self.models_dir / "runs"
         runs_project.mkdir(parents=True, exist_ok=True)
         run_name = f"{clean_name}_{datetime.now().strftime('%Y%m%d_%H%M%S')}"
 
-        model = YOLO(base_model)
+        model = YOLO(resolved_base_model)
 
         def _on_train_batch_end(trainer: Any) -> None:
             if self._stop_event.is_set():
