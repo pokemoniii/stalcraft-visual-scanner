@@ -14,7 +14,9 @@ DIST_DIR = PROJECT_DIR / "dist"
 BUILD_DIR = PROJECT_DIR / "build"
 OUTPUT_EXE = DIST_DIR / "STALCRAFT_Visual_Scanner.exe"
 BUNDLED_MODEL = PROJECT_DIR / "models" / "yolov8n.pt"
+BUNDLED_STALCRAFT_MODEL = PROJECT_DIR / "models" / "stalcraft_best.pt"
 MIN_MODEL_BYTES = 5_000_000
+MIN_STALCRAFT_BYTES = 1_000_000
 MODEL_DOWNLOAD_URLS = (
     "https://github.com/ultralytics/assets/releases/download/v8.4.0/yolov8n.pt",
     "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt",
@@ -47,6 +49,23 @@ def ensure_bundled_model() -> None:
             print(f"Download failed ({url}): {exc}")
 
     print(f"ERROR: Could not obtain valid {BUNDLED_MODEL} (>5 MB).")
+    sys.exit(1)
+
+
+def ensure_stalcraft_model() -> None:
+    """Verify models/stalcraft_best.pt exists (>1 MB) for bundling inside the .exe."""
+    if (
+        BUNDLED_STALCRAFT_MODEL.exists()
+        and BUNDLED_STALCRAFT_MODEL.stat().st_size >= MIN_STALCRAFT_BYTES
+    ):
+        size_mb = BUNDLED_STALCRAFT_MODEL.stat().st_size / (1024 * 1024)
+        print(f"Pretrained STALCRAFT model ready: {BUNDLED_STALCRAFT_MODEL} ({size_mb:.2f} MB)")
+        return
+
+    print(
+        f"ERROR: Pretrained STALCRAFT model missing or corrupt: {BUNDLED_STALCRAFT_MODEL} "
+        f"(expected >= {MIN_STALCRAFT_BYTES} bytes)."
+    )
     sys.exit(1)
 
 
@@ -128,6 +147,7 @@ def main() -> int:
 
     torch_version, cuda_available = verify_environment()
     ensure_bundled_model()
+    ensure_stalcraft_model()
     if not args.no_clean:
         clean_build_dirs()
 

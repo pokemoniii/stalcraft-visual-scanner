@@ -9,7 +9,7 @@ PROJECT_DIR = Path(SPECPATH).resolve()
 # Collect Ultralytics YAML configs and assets required at runtime
 datas = collect_data_files("ultralytics")
 
-# Bundle base YOLOv8n weights directly inside the .exe for 100% offline startup
+# Bundle base YOLOv8n + pretrained STALCRAFT: X weights directly inside the .exe
 BUNDLED_YOLO = PROJECT_DIR / "models" / "yolov8n.pt"
 if not BUNDLED_YOLO.exists() or BUNDLED_YOLO.stat().st_size < 5_000_000:
     raise FileNotFoundError(
@@ -17,6 +17,15 @@ if not BUNDLED_YOLO.exists() or BUNDLED_YOLO.stat().st_size < 5_000_000:
         "Download yolov8n.pt (>5 MB) into models/ before running PyInstaller."
     )
 datas.append((str(BUNDLED_YOLO), "models"))
+
+BUNDLED_STALCRAFT = PROJECT_DIR / "models" / "stalcraft_best.pt"
+if BUNDLED_STALCRAFT.exists() and BUNDLED_STALCRAFT.stat().st_size >= 1_000_000:
+    datas.append((str(BUNDLED_STALCRAFT), "models"))
+else:
+    raise FileNotFoundError(
+        f"Pretrained STALCRAFT model missing or corrupt: {BUNDLED_STALCRAFT}. "
+        "Ensure models/stalcraft_best.pt (>1 MB) exists before running PyInstaller."
+    )
 
 hiddenimports = [
     # Local application modules

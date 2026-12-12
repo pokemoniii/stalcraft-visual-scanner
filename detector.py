@@ -356,14 +356,19 @@ class YOLOModelWrapper:
             return "cpu"
         return "cpu"
 
-    MIN_VALID_YOLOV8N_BYTES: int = 1_000_000
+    MIN_VALID_WEIGHTS_BYTES: int = 1_000_000
+    MIN_VALID_YOLOV8N_BYTES: int = MIN_VALID_WEIGHTS_BYTES
+
+    @classmethod
+    def _is_valid_weights_file(cls, path: Path) -> bool:
+        try:
+            return path.is_file() and path.stat().st_size >= cls.MIN_VALID_WEIGHTS_BYTES
+        except OSError:
+            return False
 
     @classmethod
     def _is_valid_yolov8n_file(cls, path: Path) -> bool:
-        try:
-            return path.is_file() and path.stat().st_size >= cls.MIN_VALID_YOLOV8N_BYTES
-        except OSError:
-            return False
+        return cls._is_valid_weights_file(path)
 
     @classmethod
     def _cleanup_corrupt_yolov8n(cls) -> None:
@@ -379,7 +384,7 @@ class YOLOModelWrapper:
                 continue
             seen.add(resolved)
             try:
-                if path.is_file() and path.stat().st_size < cls.MIN_VALID_YOLOV8N_BYTES:
+                if path.is_file() and path.stat().st_size < cls.MIN_VALID_WEIGHTS_BYTES:
                     logger.warning(
                         "Удаление повреждённого/неполного файла весов (%d байт): %s",
                         path.stat().st_size,
@@ -390,45 +395,56 @@ class YOLOModelWrapper:
                 logger.warning("Не удалось удалить повреждённый файл %s: %s", path, exc)
 
     @classmethod
-    def _ensure_bundled_yolov8n(cls) -> Path | None:
-        """In frozen PyInstaller builds, extract bundled yolov8n.pt to MODELS_DIR (or use _MEIPASS)."""
+    def _ensure_bundled_model(cls, filename: str) -> Path | None:
+        """In frozen PyInstaller builds, extract bundled models/<filename> to MODELS_DIR (or use _MEIPASS)."""
         if not (getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS")):
             return None
 
-        bundled = Path(getattr(sys, "_MEIPASS")) / "models" / "yolov8n.pt"
-        if not cls._is_valid_yolov8n_file(bundled):
+        bundled = Path(getattr(sys, "_MEIPASS")) / "models" / filename
+        if not cls._is_valid_weights_file(bundled):
             return None
 
-        target = MODELS_DIR / "yolov8n.pt"
-        if cls._is_valid_yolov8n_file(target):
+        target = MODELS_DIR / filename
+        if cls._is_valid_weights_file(target):
             return target
 
         try:
             MODELS_DIR.mkdir(parents=True, exist_ok=True)
             shutil.copy2(bundled, target)
-            if cls._is_valid_yolov8n_file(target):
-                logger.info("Встроенные веса yolov8n.pt скопированы в %s", target)
+            if cls._is_valid_weights_file(target):
+                logger.info("Встроенные веса %s скопированы в %s", filename, target)
                 return target
         except OSError as exc:
             logger.warning(
-                "Не удалось скопировать встроенные веса в %s (%s) — загрузка напрямую из _MEIPASS.",
+                "Не удалось скопировать встроенные веса %s в %s (%s) — загрузка напрямую из _MEIPASS.",
+                filename,
                 target,
                 exc,
             )
 
         return bundled
 
+    @classmethod
+    def _ensure_bundled_yolov8n(cls) -> Path | None:
+        """Backward-compatible helper to extract bundled yolov8n.pt in frozen builds."""
+        return cls._ensure_bundled_model("yolov8n.pt")
+
     def _resolve_model_path(self, model_path: str | None = None) -> tuple[str, bool]:
         """Return ``(resolved_path, is_explicit_user_file)``."""
         self._cleanup_corrupt_yolov8n()
 
+        # In frozen builds, ensure both bundled models are extracted to MODELS_DIR if present
+        bundled_best = self._ensure_bundled_model("stalcraft_best.pt")
+        bundled_nano = self._ensure_bundled_model("yolov8n.pt")
+
         if model_path and str(model_path).strip():
             req = str(model_path).strip()
-            if req.lower() == "yolov8n.pt":
-                local_nano = MODELS_DIR / "yolov8n.pt"
-                if self._is_valid_yolov8n_file(local_nano):
-                    return str(local_nano), False
-                bundled = self._ensure_bundled_yolov8n()
+            req_lower = req.lower()
+            if req_lower in ("stalcraft_best.pt", "yolov8n.pt"):
+                local_file = MODELS_DIR / req_lower
+                if self._is_valid_weights_file(local_file):
+                    return str(local_file), False
+                bundled = bundled_best if req_lower == "stalcraft_best.pt" else bundled_nano
                 if bundled is not None:
                     return str(bundled), False
             return req, True
@@ -436,20 +452,22 @@ class YOLOModelWrapper:
         if self.config.model_path and str(self.config.model_path).strip():
             cfg_path = Path(self.config.model_path)
             if cfg_path.is_file():
-                if cfg_path.name.lower() != "yolov8n.pt" or self._is_valid_yolov8n_file(cfg_path):
+                if cfg_path.name.lower() != "yolov8n.pt" or self._is_valid_weights_file(cfg_path):
                     return str(cfg_path), True
+
+        if bundled_best is not None:
+            return str(bundled_best), False
 
         best_custom = MODELS_DIR / "stalcraft_best.pt"
         if best_custom.is_file():
             return str(best_custom), False
 
         local_nano = MODELS_DIR / "yolov8n.pt"
-        if self._is_valid_yolov8n_file(local_nano):
+        if self._is_valid_weights_file(local_nano):
             return str(local_nano), False
 
-        bundled = self._ensure_bundled_yolov8n()
-        if bundled is not None:
-            return str(bundled), False
+        if bundled_nano is not None:
+            return str(bundled_nano), False
 
         return "yolov8n.pt", False
 
