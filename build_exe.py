@@ -76,6 +76,8 @@ def verify_environment() -> tuple[str, bool]:
         ("PySide6", "PySide6"),
         ("cv2", "opencv-python"),
         ("mss", "mss"),
+        ("dxcam", "dxcam"),
+        ("comtypes", "comtypes"),
         ("PIL", "Pillow"),
         ("yaml", "PyYAML"),
         ("psutil", "psutil"),

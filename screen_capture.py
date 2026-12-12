@@ -1,13 +1,17 @@
 """Thread-safe, high-FPS screen capture module for STALCRAFT X VISUAL SCANNER.
 
-Uses MSS with per-thread GDI contexts (threading.local) so capture calls from
-PySide6 background QThreads on Windows 11 never encounter thread-affinity errors.
+Primary backend on Windows 11: DXGI Desktop Duplication via `dxcam` (captures
+Vulkan, DirectX 12, DirectX 11, and OpenGL swapchains directly from DWM/GPU).
+Automatic seamless fallback: `mss` with per-thread GDI contexts (`threading.local`)
+so capture calls from PySide6 background QThreads never hit GDI thread-affinity errors.
+
 Strictly captures visible screen pixels only.
 """
 
 from __future__ import annotations
 
 import logging
+import sys
 import threading
 import time
 from dataclasses import dataclass
@@ -32,20 +36,39 @@ class MonitorInfo:
 
 
 class ScreenCapture:
-    """Fast, thread-safe screen grabber with optional proportional downscaling."""
+    """Fast, thread-safe screen grabber with DXGI (dxcam) primary + MSS fallback."""
 
     def __init__(
         self,
         monitor_index: int = 1,
         max_width: int = 1280,
         max_height: int = 720,
+        prefer_dxgi: bool = True,
     ) -> None:
         self._lock = threading.RLock()
         self._local = threading.local()
         self._monitor_index: int = max(0, int(monitor_index))
         self._max_width: int = max(320, int(max_width))
         self._max_height: int = max(240, int(max_height))
+        self._prefer_dxgi: bool = bool(prefer_dxgi)
         self._closed: bool = False
+
+        # DXGI (dxcam) state — lazily initialized on first grab
+        self._dxgi_cam: Any = None
+        self._dxgi_output_idx: int | None = None
+        self._dxgi_failed: bool = False
+        self._last_dxgi_frame: np.ndarray | None = None
+        self._backend_name: str = "init"
+
+    @property
+    def backend_name(self) -> str:
+        """Return active capture backend identifier ('dxgi', 'mss', or 'init')."""
+        with self._lock:
+            return self._backend_name
+
+    # ------------------------------------------------------------------
+    # MSS (GDI fallback + monitor geometry enumeration)
+    # ------------------------------------------------------------------
 
     def _get_sct(self) -> Any:
         """Return (or lazily create) the thread-local MSS instance."""
@@ -122,10 +145,141 @@ class ScreenCapture:
             )
         return result
 
+    # ------------------------------------------------------------------
+    # DXGI Desktop Duplication (dxcam)
+    # ------------------------------------------------------------------
+
+    def _release_dxgi_locked(self) -> None:
+        """Release active dxcam camera handle. Caller must hold self._lock."""
+        cam = self._dxgi_cam
+        self._dxgi_cam = None
+        self._dxgi_output_idx = None
+        self._last_dxgi_frame = None
+        if cam is not None:
+            try:
+                cam.release()
+            except Exception:
+                pass
+
+    def _ensure_dxgi_camera_locked(self, output_idx: int) -> Any | None:
+        """Lazily create/reuse dxcam camera for output_idx. Caller must hold self._lock."""
+        if self._dxgi_cam is not None and self._dxgi_output_idx == output_idx:
+            return self._dxgi_cam
+
+        self._release_dxgi_locked()
+
+        try:
+            import dxcam  # type: ignore[import-not-found]
+        except Exception as exc:
+            logger.info("dxcam not available (%s); using MSS fallback.", exc)
+            self._dxgi_failed = True
+            return None
+
+        try:
+            cam = dxcam.create(output_idx=output_idx, output_color="BGR")
+            if cam is None:
+                logger.warning(
+                    "dxcam.create(output_idx=%d) returned None; falling back to MSS.",
+                    output_idx,
+                )
+                self._dxgi_failed = True
+                return None
+
+            self._dxgi_cam = cam
+            self._dxgi_output_idx = output_idx
+            self._backend_name = "dxgi"
+            logger.info(
+                "Initialized DXGI Desktop Duplication (dxcam) for monitor %d (output_idx=%d).",
+                self._monitor_index,
+                output_idx,
+            )
+            return cam
+        except Exception as exc:
+            logger.warning(
+                "DXGI capture init failed for monitor %d (output_idx=%d): %s; falling back to MSS.",
+                self._monitor_index,
+                output_idx,
+                exc,
+            )
+            self._dxgi_failed = True
+            return None
+
+    def _grab_dxgi_bgr(self) -> np.ndarray | None:
+        """Attempt to capture a BGR frame via DXGI Desktop Duplication (dxcam).
+
+        Returns a valid HxWx3 uint8 BGR numpy array on success, or None to trigger
+        seamless fallback to MSS.
+        """
+        if not self._prefer_dxgi or sys.platform != "win32":
+            return None
+
+        with self._lock:
+            if self._closed:
+                raise RuntimeError("ScreenCapture instance has been closed.")
+            if self._dxgi_failed or self._monitor_index <= 0:
+                return None
+
+            output_idx = max(0, self._monitor_index - 1)
+
+            for attempt in range(2):
+                cam = self._ensure_dxgi_camera_locked(output_idx)
+                if cam is None:
+                    return None
+
+                try:
+                    frame = cam.grab()
+                    if frame is None:
+                        if self._last_dxgi_frame is not None:
+                            return self._last_dxgi_frame.copy()
+
+                        # Initial capture may return None before first desktop update;
+                        # retry briefly before falling back to MSS for this frame.
+                        for _ in range(3):
+                            time.sleep(0.015)
+                            frame = cam.grab()
+                            if frame is not None:
+                                break
+
+                    if frame is None:
+                        return None
+
+                    arr = np.asarray(frame, dtype=np.uint8)
+                    if arr.size == 0 or arr.ndim != 3 or arr.shape[2] < 3:
+                        raise RuntimeError(f"Invalid DXGI frame buffer shape: {arr.shape}")
+                    if arr.shape[2] == 4:
+                        arr = cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+                    elif not arr.flags["C_CONTIGUOUS"]:
+                        arr = np.ascontiguousarray(arr)
+
+                    self._last_dxgi_frame = arr
+                    self._backend_name = "dxgi"
+                    return arr.copy()
+                except Exception as exc:
+                    logger.warning(
+                        "DXGI grab attempt %d failed (output_idx=%d): %s",
+                        attempt + 1,
+                        output_idx,
+                        exc,
+                    )
+                    self._release_dxgi_locked()
+                    if attempt == 1:
+                        self._dxgi_failed = True
+                        return None
+
+        return None
+
+    # ------------------------------------------------------------------
+    # Configuration & Capture API
+    # ------------------------------------------------------------------
+
     def set_monitor(self, monitor_index: int) -> None:
         """Change the target monitor index (1 = primary display)."""
+        new_idx = max(0, int(monitor_index))
         with self._lock:
-            self._monitor_index = max(0, int(monitor_index))
+            if new_idx != self._monitor_index:
+                self._monitor_index = new_idx
+                self._release_dxgi_locked()
+                self._dxgi_failed = False
 
     def set_max_resolution(self, width: int, height: int) -> None:
         """Update the maximum output resolution for live scanning frames."""
@@ -133,8 +287,8 @@ class ScreenCapture:
             self._max_width = max(320, int(width))
             self._max_height = max(240, int(height))
 
-    def _grab_raw_bgr(self) -> np.ndarray:
-        """Grab the configured monitor and convert BGRA -> BGR with one automatic retry."""
+    def _grab_mss_bgr(self) -> np.ndarray:
+        """Grab the configured monitor via MSS and convert BGRA -> BGR with one retry."""
         last_exc: Exception | None = None
         for attempt in range(2):
             try:
@@ -144,6 +298,8 @@ class ScreenCapture:
                 bgra = np.asarray(raw, dtype=np.uint8)
                 if bgra.size == 0 or bgra.ndim != 3 or bgra.shape[2] < 3:
                     raise RuntimeError(f"Invalid screen capture buffer shape: {bgra.shape}")
+                with self._lock:
+                    self._backend_name = "mss"
                 if bgra.shape[2] == 4:
                     return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
                 return np.ascontiguousarray(bgra[:, :, :3])
@@ -152,6 +308,17 @@ class ScreenCapture:
                 logger.warning("Screen capture attempt %d failed: %s", attempt + 1, exc)
 
         raise RuntimeError(f"Screen capture failed after retry: {last_exc}") from last_exc
+
+    def _grab_raw_bgr(self) -> np.ndarray:
+        """Capture raw BGR frame via DXGI (dxcam) if available, falling back to MSS."""
+        if self._closed:
+            raise RuntimeError("ScreenCapture instance has been closed.")
+
+        dxgi_frame = self._grab_dxgi_bgr()
+        if dxgi_frame is not None:
+            return dxgi_frame
+
+        return self._grab_mss_bgr()
 
     def grab_frame(self) -> tuple[np.ndarray, float]:
         """Capture a BGR frame, downscaling proportionally if larger than max_width x max_height.
@@ -181,8 +348,11 @@ class ScreenCapture:
         return self._grab_raw_bgr()
 
     def close(self) -> None:
-        """Release the current thread's MSS context and mark this capture handle closed."""
-        self._closed = True
+        """Release DXGI and current thread's MSS resources and mark handle closed."""
+        with self._lock:
+            self._closed = True
+            self._release_dxgi_locked()
+
         sct = getattr(self._local, "sct", None)
         if sct is not None:
             try:

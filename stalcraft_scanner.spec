@@ -44,6 +44,9 @@ hiddenimports = [
     "cv2",
     "mss",
     "mss.windows",
+    "dxcam",
+    "comtypes",
+    "comtypes.stream",
     "PIL",
     "PIL.Image",
     "yaml",
@@ -66,6 +69,8 @@ hiddenimports = [
     "ultralytics.data",
 ]
 hiddenimports += collect_submodules("ultralytics.nn.modules")
+hiddenimports += collect_submodules("dxcam")
+hiddenimports += collect_submodules("comtypes")
 
 excludes = [
     # Unused stdlib / test / notebook tooling

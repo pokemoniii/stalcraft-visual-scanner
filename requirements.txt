@@ -13,7 +13,9 @@ numpy>=1.26.0,<2.0.0
 Pillow>=10.2.0,<11.0.0
 PyYAML>=6.0.1,<7.0.0
 
-# High-FPS Windows Screen Capture (visible pixels only)
+# High-FPS Windows Screen Capture (visible pixels only: DXGI Desktop Duplication + MSS fallback)
+dxcam>=0.3.0; sys_platform == "win32"
+comtypes>=1.2.0; sys_platform == "win32"
 mss>=9.0.1,<10.0.0
 
 # Desktop GUI (Dark Tactical HUD)
