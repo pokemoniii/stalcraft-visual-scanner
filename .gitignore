@@ -20,12 +20,16 @@ logs/*.log
 !logs/.gitkeep
 scanner_config.json
 
-# Datasets & trained model weights (keep folder structure via .gitkeep)
+# Datasets, gameplay videos & trained model weights (keep folder structure via .gitkeep)
 datasets/*
 !datasets/.gitkeep
+videos/
 models/*.pt
+models/*.pt.bak
 models/*.onnx
+models/runs/
 !models/.gitkeep
+*.bak
 
 # OS metadata
 .DS_Store

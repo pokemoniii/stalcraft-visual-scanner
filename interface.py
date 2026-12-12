@@ -415,6 +415,8 @@ class LivePreviewWidget(QWidget):
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._pixmap: QPixmap | None = None
+        self._scaled_pixmap: QPixmap | None = None
+        self._scaled_size: tuple[int, int] = (0, 0)
         self._placeholder: str = (
             "STALCRAFT X VISUAL SCANNER\n\n"
             "Нажмите «Запустить сканирование», чтобы начать анализ экрана в реальном времени.\n"
@@ -434,12 +436,15 @@ class LivePreviewWidget(QWidget):
             h,
             ch * w,
             QImage.Format.Format_RGB888,
-        ).copy()
+        )
+        # QPixmap.fromImage copies pixel data into the pixmap surface immediately.
         self._pixmap = QPixmap.fromImage(qimg)
+        self._scaled_pixmap = None
         self.update()
 
     def clear_preview(self, message: str | None = None) -> None:
         self._pixmap = None
+        self._scaled_pixmap = None
         if message is not None:
             self._placeholder = message
         self.update()
@@ -455,11 +460,15 @@ class LivePreviewWidget(QWidget):
         painter.drawRect(rect.adjusted(0, 0, -1, -1))
 
         if self._pixmap is not None and not self._pixmap.isNull():
-            scaled = self._pixmap.scaled(
-                rect.size(),
-                Qt.AspectRatioMode.KeepAspectRatio,
-                Qt.TransformationMode.SmoothTransformation,
-            )
+            target_size = (rect.width(), rect.height())
+            if self._scaled_pixmap is None or self._scaled_size != target_size:
+                self._scaled_pixmap = self._pixmap.scaled(
+                    rect.size(),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                self._scaled_size = target_size
+            scaled = self._scaled_pixmap
             x = (rect.width() - scaled.width()) // 2
             y = (rect.height() - scaled.height()) // 2
             painter.drawPixmap(x, y, scaled)
@@ -499,6 +508,8 @@ class ScannerWorker(QThread):
         self._registry = artifact_registry
 
         self._stop_event = threading.Event()
+        self._preview_enabled = threading.Event()
+        self._preview_enabled.set()
         self._pending_model_path: str | None = None
         self._reload_model_requested: bool = False
         self._config_dirty: bool = False
@@ -506,6 +517,13 @@ class ScannerWorker(QThread):
 
         self._engine: VisualScannerEngine | None = None
         self._capture: ScreenCapture | None = None
+
+    def set_preview_enabled(self, enabled: bool) -> None:
+        """Toggle expensive HUD annotation rendering when live preview is hidden."""
+        if enabled:
+            self._preview_enabled.set()
+        else:
+            self._preview_enabled.clear()
 
     def update_config(self, config: AppConfig) -> None:
         """Thread-safely push live configuration updates to the running worker."""
@@ -606,7 +624,11 @@ class ScannerWorker(QThread):
                     self._sleep_interruptible(0.25)
                     continue
 
-                result: ScanResult = engine.process_frame(frame_bgr, capture_ms=capture_ms)
+                result: ScanResult = engine.process_frame(
+                    frame_bgr,
+                    capture_ms=capture_ms,
+                    draw_preview=self._preview_enabled.is_set(),
+                )
                 self.frame_ready.emit(result)
 
                 # Precise frame pacing for target FPS
@@ -648,6 +670,18 @@ class ScannerWorker(QThread):
 # ---------------------------------------------------------------------------
 # Background Auto-Updater Workers
 # ---------------------------------------------------------------------------
+
+
+class StatsWorker(QThread):
+    """Collects GPU/RAM telemetry off the GUI thread so NVML/nvidia-smi never freezes UI."""
+
+    stats_ready = Signal(object)  # GPUStats
+
+    def run(self) -> None:
+        try:
+            self.stats_ready.emit(get_system_stats())
+        except Exception as exc:
+            logger.debug("Background telemetry poll failed: %s", exc)
 
 
 class UpdateCheckWorker(QThread):
@@ -758,6 +792,8 @@ class OverlayWindow(QWidget):
 
         self._label_font = QFont("Segoe UI", 10, QFont.Weight.Bold)
         self._badge_font = QFont("Consolas", 9, QFont.Weight.Bold)
+        self._label_fm = QFontMetrics(self._label_font)
+        self._badge_fm = QFontMetrics(self._badge_font)
 
         # Smooth ~60 FPS interpolation timer (pauses automatically when idle)
         self._anim_timer = QTimer(self)
@@ -888,6 +924,7 @@ class OverlayWindow(QWidget):
         self._target_boxes = new_targets
 
         # Drop vanished tracks immediately
+        had_boxes = bool(self._display_boxes)
         for stale_key in [k for k in self._display_boxes if k not in new_targets]:
             del self._display_boxes[stale_key]
 
@@ -902,11 +939,13 @@ class OverlayWindow(QWidget):
                 if max(abs(t - c) for t, c in zip(tgt_coords, cur_coords)) > 0.5:
                     needs_anim = True
 
-        if needs_anim and self.isVisible():
+        if not new_targets:
+            self._anim_timer.stop()
+            if not had_boxes:
+                return
+        elif needs_anim and self.isVisible():
             if not self._anim_timer.isActive():
                 self._anim_timer.start()
-        elif not new_targets:
-            self._anim_timer.stop()
 
         self.update()
 
@@ -971,9 +1010,8 @@ class OverlayWindow(QWidget):
         # Subtle top-left active indicator pill
         painter.setFont(self._badge_font)
         badge_text = "STALCRAFT SCANNER: ON"
-        badge_fm = QFontMetrics(self._badge_font)
-        bw = badge_fm.horizontalAdvance(badge_text) + 18
-        bh = badge_fm.height() + 8
+        bw = self._badge_fm.horizontalAdvance(badge_text) + 18
+        bh = self._badge_fm.height() + 8
         badge_rect = QRect(12, 12, bw, bh)
         painter.setPen(QPen(QColor(56, 189, 248, 210), 1))
         painter.setBrush(QColor(13, 17, 23, 175))
@@ -986,7 +1024,7 @@ class OverlayWindow(QWidget):
             return
 
         painter.setFont(self._label_font)
-        fm = QFontMetrics(self._label_font)
+        fm = self._label_fm
 
         for det, (rx1, ry1, rx2, ry2) in self._display_boxes.values():
             x1 = max(0, min(w - 1, int(round(rx1 * scale_x))))
@@ -1072,6 +1110,9 @@ class MainWindow(QMainWindow):
         self.overlay_window = OverlayWindow(artifact_registry=self.registry)
         self._last_frame_shape: tuple[int, int] = (1280, 720)
         self._is_running: bool = False
+        self._stats_worker: StatsWorker | None = None
+        self._last_cuda_badge_state: bool | None = None
+        self._last_table_sig: tuple[Any, ...] = ()
 
         self.setWindowTitle("STALCRAFT X VISUAL SCANNER — Анализ экрана (CV)")
         self.resize(1420, 860)
@@ -1083,12 +1124,12 @@ class MainWindow(QMainWindow):
         self._refresh_model_list(select_path=self.config.model_path)
         self._sync_controls_from_config()
 
-        # System GPU / RAM telemetry timer (every 1.5 seconds)
+        # System GPU / RAM telemetry timer (polled off the GUI thread every 1.5 seconds)
         self._stats_timer = QTimer(self)
         self._stats_timer.setInterval(1500)
         self._stats_timer.timeout.connect(self._update_system_stats)
         self._stats_timer.start()
-        self._update_system_stats()
+        QTimer.singleShot(50, self._update_system_stats)
 
         # Silent background update check 1.5s after launch
         self._update_check_timer = QTimer(self)
@@ -1096,6 +1137,10 @@ class MainWindow(QMainWindow):
         self._update_check_timer.setInterval(1500)
         self._update_check_timer.timeout.connect(self._start_silent_update_check)
         self._update_check_timer.start()
+
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._cleanup_background_workers)
 
     # ------------------------------------------------------------------
     # UI Construction
@@ -1658,6 +1703,7 @@ class MainWindow(QMainWindow):
         self.unconfirmed_label.setText("Отфильтровано неподтверждённых: 0")
         self.preview_info_label.setText("Сканирование остановлено")
         self.radar_widget.clear()
+        self._last_table_sig = ()
         self.detections_table.setRowCount(0)
 
     def _on_worker_finished(self) -> None:
@@ -1677,12 +1723,15 @@ class MainWindow(QMainWindow):
         if not isinstance(result, ScanResult):
             return
 
+        skip_preview = self.isMinimized() or (
+            self.config.enable_overlay and not self.isActiveWindow()
+        )
+        if self._worker is not None:
+            self._worker.set_preview_enabled(not skip_preview)
+
         if result.frame is not None and result.frame.size > 0:
             h, w = result.frame.shape[:2]
             self._last_frame_shape = (w, h)
-            skip_preview = self.isMinimized() or (
-                self.config.enable_overlay and not self.isActiveWindow()
-            )
             if not skip_preview:
                 self.preview_widget.set_frame_bgr(result.frame)
             self.preview_info_label.setText(
@@ -1696,7 +1745,7 @@ class MainWindow(QMainWindow):
         )
 
         enemy_cnt = sum(1 for d in result.detections if d.category == "enemy")
-        art_cnt = sum(1 for d in result.detections if d.category != "enemy")
+        art_cnt = len(result.detections) - enemy_cnt
         self.counts_label.setText(f"Враги: {enemy_cnt}  |  Артефакты: {art_cnt}")
 
         fw, fh = self._last_frame_shape
@@ -1706,38 +1755,62 @@ class MainWindow(QMainWindow):
             self.overlay_window.update_detections(result.detections, fw, fh)
 
     def _update_detections_table(self, detections: list[Detection]) -> None:
+        if not detections:
+            if self.detections_table.rowCount() > 0:
+                self.detections_table.setRowCount(0)
+                self._last_table_sig = ()
+            return
+
         sorted_dets = sorted(
             detections,
             key=lambda d: (0 if d.category == "enemy" else 1, -d.confidence),
         )
-        self.detections_table.setRowCount(len(sorted_dets))
+        sig = tuple(
+            (
+                d.category,
+                d.display_name,
+                int(round(d.confidence * 100)),
+                d.hits,
+                d.source,
+            )
+            for d in sorted_dets
+        )
+        if sig == self._last_table_sig:
+            return
+        self._last_table_sig = sig
 
-        for row, det in enumerate(sorted_dets):
-            is_enemy = det.category == "enemy"
-            cat_text = "Противник" if is_enemy else "Артефакт"
-            cat_color = QColor("#ef4444") if is_enemy else QColor("#22c55e")
+        self.detections_table.setUpdatesEnabled(False)
+        try:
+            self.detections_table.setRowCount(len(sorted_dets))
 
-            cat_item = QTableWidgetItem(cat_text)
-            cat_item.setForeground(cat_color)
+            for row, (det, (_, _, pct, hits, src)) in enumerate(zip(sorted_dets, sig)):
+                is_enemy = det.category == "enemy"
+                cat_text = "Противник" if is_enemy else "Артефакт"
+                cat_color = QColor("#ef4444") if is_enemy else QColor("#22c55e")
 
-            name_item = QTableWidgetItem(det.display_name)
-            conf_item = QTableWidgetItem(f"{int(round(det.confidence * 100))}%")
-            conf_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                cat_item = QTableWidgetItem(cat_text)
+                cat_item.setForeground(cat_color)
 
-            hits_item = QTableWidgetItem(str(det.hits))
-            hits_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                name_item = QTableWidgetItem(det.display_name)
+                conf_item = QTableWidgetItem(f"{pct}%")
+                conf_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
-            src_text = "zoom" if det.source == "zoom" else "full"
-            src_item = QTableWidgetItem(src_text)
-            src_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
-            if det.source == "zoom":
-                src_item.setForeground(QColor("#38bdf8"))
+                hits_item = QTableWidgetItem(str(hits))
+                hits_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
 
-            self.detections_table.setItem(row, 0, cat_item)
-            self.detections_table.setItem(row, 1, name_item)
-            self.detections_table.setItem(row, 2, conf_item)
-            self.detections_table.setItem(row, 3, hits_item)
-            self.detections_table.setItem(row, 4, src_item)
+                src_text = "zoom" if src == "zoom" else "full"
+                src_item = QTableWidgetItem(src_text)
+                src_item.setTextAlignment(Qt.AlignmentFlag.AlignCenter)
+                if src == "zoom":
+                    src_item.setForeground(QColor("#38bdf8"))
+
+                self.detections_table.setItem(row, 0, cat_item)
+                self.detections_table.setItem(row, 1, name_item)
+                self.detections_table.setItem(row, 2, conf_item)
+                self.detections_table.setItem(row, 3, hits_item)
+                self.detections_table.setItem(row, 4, src_item)
+        finally:
+            self.detections_table.setUpdatesEnabled(True)
 
     def _on_worker_status(self, message: str) -> None:
         self.status_bar.showMessage(message)
@@ -1870,17 +1943,28 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
 
     def _update_system_stats(self) -> None:
-        stats: GPUStats = get_system_stats()
+        if self._stats_worker is not None and self._stats_worker.isRunning():
+            return
+        worker = StatsWorker(parent=self)
+        worker.stats_ready.connect(self._apply_system_stats)
+        self._stats_worker = worker
+        worker.start()
+
+    def _apply_system_stats(self, stats: Any) -> None:
+        if not isinstance(stats, GPUStats):
+            return
 
         self.gpu_name_label.setText(f"GPU: {stats.device_name}")
 
-        if stats.cuda_available:
-            self.cuda_badge.setText("CUDA: Активна")
-            self.cuda_badge.setObjectName("cudaActiveBadge")
-        else:
-            self.cuda_badge.setText("CUDA: CPU режим")
-            self.cuda_badge.setObjectName("cudaCpuBadge")
-        self._repolish(self.cuda_badge)
+        if self._last_cuda_badge_state != stats.cuda_available:
+            self._last_cuda_badge_state = stats.cuda_available
+            if stats.cuda_available:
+                self.cuda_badge.setText("CUDA: Активна")
+                self.cuda_badge.setObjectName("cudaActiveBadge")
+            else:
+                self.cuda_badge.setText("CUDA: CPU режим")
+                self.cuda_badge.setObjectName("cudaCpuBadge")
+            self._repolish(self.cuda_badge)
 
         if stats.vram_total_mb > 0:
             vram_pct = int(round(min(100.0, (stats.vram_used_mb / stats.vram_total_mb) * 100.0)))
@@ -2115,21 +2199,33 @@ class MainWindow(QMainWindow):
             style.polish(widget)
         widget.update()
 
-    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+    def _cleanup_background_workers(self) -> None:
+        """Stop timers and wait for all background QThreads before widget teardown."""
         self._stats_timer.stop()
         self._update_check_timer.stop()
+        if self._stats_worker is not None and self._stats_worker.isRunning():
+            self._stats_worker.wait(2000)
         if self._update_download_worker is not None and self._update_download_worker.isRunning():
             self._update_download_worker.cancel()
             self._update_download_worker.wait(3000)
         if self._update_check_worker is not None and self._update_check_worker.isRunning():
             self._update_check_worker.wait(2000)
         self._close_update_progress_dialog()
+        self.stop_scanning()
+
+    def close(self) -> bool:  # noqa: A003
+        # Qt does not emit closeEvent when closing a hidden widget; clean up threads explicitly.
+        if not self.isVisible():
+            self._cleanup_background_workers()
+        return super().close()
+
+    def closeEvent(self, event: QCloseEvent) -> None:  # noqa: N802
+        self._cleanup_background_workers()
         if self._training_dialog is not None:
             try:
                 self._training_dialog.close()
             except Exception:
                 pass
-        self.stop_scanning()
         try:
             self.overlay_window.close()
         except Exception:

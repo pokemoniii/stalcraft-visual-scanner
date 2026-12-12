@@ -816,6 +816,8 @@ class AnnotationCanvas(QWidget):
         self._dragging: bool = False
         self._drag_start: QPointF = QPointF()
         self._drag_end: QPointF = QPointF()
+        self._placeholder_font = QFont("Segoe UI", 12)
+        self._label_font = QFont("Segoe UI", 9, QFont.Weight.Bold)
 
     def set_class_metadata(
         self, classes: list[tuple[int, str, str, tuple[int, int, int]]]
@@ -1033,8 +1035,7 @@ class AnnotationCanvas(QWidget):
 
         if self._pixmap is None or self._pixmap.isNull():
             painter.setPen(QColor("#8b949e"))
-            font = QFont("Segoe UI", 12)
-            painter.setFont(font)
+            painter.setFont(self._placeholder_font)
             painter.drawText(
                 self.rect(),
                 Qt.AlignmentFlag.AlignCenter,
@@ -1046,8 +1047,7 @@ class AnnotationCanvas(QWidget):
         self._image_rect = self._compute_image_rect()
         painter.drawPixmap(self._image_rect.toRect(), self._pixmap)
 
-        label_font = QFont("Segoe UI", 9, QFont.Weight.Bold)
-        painter.setFont(label_font)
+        painter.setFont(self._label_font)
         fm = painter.fontMetrics()
 
         for idx, box in enumerate(self._boxes):
@@ -1280,6 +1280,7 @@ class TrainingStudioDialog(QDialog):
         )
 
         self._current_image_path: Path | None = None
+        self._annotations_cache: dict[Path, list[tuple[int, float, float, float, float]]] = {}
         self._last_data_yaml: Path | None = (
             self.dataset_manager.data_yaml_path
             if self.dataset_manager.data_yaml_path.is_file()
@@ -1543,10 +1544,13 @@ class TrainingStudioDialog(QDialog):
         target = select_path or self._current_image_path
         self.image_list.blockSignals(True)
         self.image_list.clear()
+        self._annotations_cache.clear()
 
         selected_row = -1
         for row, img_path in enumerate(self.dataset_manager.list_images()):
-            box_count = len(self.dataset_manager.load_annotations(img_path))
+            boxes = self.dataset_manager.load_annotations(img_path)
+            self._annotations_cache[img_path] = boxes
+            box_count = len(boxes)
             badge = f"[{box_count}]" if box_count > 0 else "[—]"
             item = QListWidgetItem(f"{badge} {img_path.name}")
             item.setData(Qt.ItemDataRole.UserRole, str(img_path))
@@ -1564,15 +1568,29 @@ class TrainingStudioDialog(QDialog):
             self.canvas.set_image(None)
 
     def _refresh_stats(self) -> None:
-        stats = self.dataset_manager.get_stats()
+        class_names = self.registry.all_yolo_class_names()
+        annotated_images = 0
+        total_boxes = 0
+        class_counts: dict[str, int] = {}
+
+        for boxes in self._annotations_cache.values():
+            if boxes:
+                annotated_images += 1
+                total_boxes += len(boxes)
+                for cls_id, *_ in boxes:
+                    if 0 <= cls_id < len(class_names):
+                        cls_key = class_names[cls_id]
+                    else:
+                        cls_key = f"class_{cls_id}"
+                    class_counts[cls_key] = class_counts.get(cls_key, 0) + 1
+
         lines = [
-            f"Всего скриншотов: {stats['total_images']}",
-            f"Размечено: {stats['annotated_images']}",
-            f"Всего рамок: {stats['total_boxes']}",
+            f"Всего скриншотов: {len(self._annotations_cache)}",
+            f"Размечено: {annotated_images}",
+            f"Всего рамок: {total_boxes}",
         ]
-        counts: dict[str, int] = stats["class_counts"]
-        if counts:
-            top_items = sorted(counts.items(), key=lambda kv: kv[1], reverse=True)[:6]
+        if class_counts:
+            top_items = sorted(class_counts.items(), key=lambda kv: kv[1], reverse=True)[:6]
             breakdown = ", ".join(f"{k}: {v}" for k, v in top_items)
             lines.append(f"Классы: {breakdown}")
         self.stats_label.setText("\n".join(lines))
@@ -1582,6 +1600,7 @@ class TrainingStudioDialog(QDialog):
             return
         boxes = self.canvas.get_boxes()
         self.dataset_manager.save_annotations(self._current_image_path, boxes)
+        self._annotations_cache[self._current_image_path] = list(boxes)
         # Update badge on current item without resetting selection.
         cur_item = self.image_list.currentItem()
         if cur_item is not None:

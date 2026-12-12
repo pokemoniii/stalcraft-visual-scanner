@@ -204,7 +204,7 @@ class ScreenCapture:
             self._dxgi_failed = True
             return None
 
-    def _grab_dxgi_bgr(self) -> np.ndarray | None:
+    def _grab_dxgi_bgr(self, copy_frame: bool = True) -> np.ndarray | None:
         """Attempt to capture a BGR frame via DXGI Desktop Duplication (dxcam).
 
         Returns a valid HxWx3 uint8 BGR numpy array on success, or None to trigger
@@ -230,7 +230,11 @@ class ScreenCapture:
                     frame = cam.grab()
                     if frame is None:
                         if self._last_dxgi_frame is not None:
-                            return self._last_dxgi_frame.copy()
+                            return (
+                                self._last_dxgi_frame.copy()
+                                if copy_frame
+                                else self._last_dxgi_frame
+                            )
 
                         # Initial capture may return None before first desktop update;
                         # retry briefly before falling back to MSS for this frame.
@@ -253,7 +257,7 @@ class ScreenCapture:
 
                     self._last_dxgi_frame = arr
                     self._backend_name = "dxgi"
-                    return arr.copy()
+                    return arr.copy() if copy_frame else arr
                 except Exception as exc:
                     logger.warning(
                         "DXGI grab attempt %d failed (output_idx=%d): %s",
@@ -287,38 +291,62 @@ class ScreenCapture:
             self._max_width = max(320, int(width))
             self._max_height = max(240, int(height))
 
-    def _grab_mss_bgr(self) -> np.ndarray:
-        """Grab the configured monitor via MSS and convert BGRA -> BGR with one retry."""
+    def _grab_mss_raw(self) -> np.ndarray:
+        """Grab the configured monitor via MSS as a raw uint8 array (BGRA or BGR) with one retry."""
         last_exc: Exception | None = None
         for attempt in range(2):
             try:
                 sct = self._get_sct() if attempt == 0 else self._reset_thread_sct()
                 monitor = self._resolve_monitor_dict(sct)
                 raw = sct.grab(monitor)
-                bgra = np.asarray(raw, dtype=np.uint8)
-                if bgra.size == 0 or bgra.ndim != 3 or bgra.shape[2] < 3:
-                    raise RuntimeError(f"Invalid screen capture buffer shape: {bgra.shape}")
+                arr = np.asarray(raw, dtype=np.uint8)
+                if arr.size == 0 or arr.ndim != 3 or arr.shape[2] < 3:
+                    raise RuntimeError(f"Invalid screen capture buffer shape: {arr.shape}")
                 with self._lock:
                     self._backend_name = "mss"
-                if bgra.shape[2] == 4:
-                    return cv2.cvtColor(bgra, cv2.COLOR_BGRA2BGR)
-                return np.ascontiguousarray(bgra[:, :, :3])
+                return arr
             except Exception as exc:
                 last_exc = exc
                 logger.warning("Screen capture attempt %d failed: %s", attempt + 1, exc)
 
         raise RuntimeError(f"Screen capture failed after retry: {last_exc}") from last_exc
 
+    @staticmethod
+    def _ensure_bgr(arr: np.ndarray) -> np.ndarray:
+        """Convert BGRA/extra-channel capture buffer to contiguous 3-channel BGR."""
+        if arr.shape[2] == 4:
+            return cv2.cvtColor(arr, cv2.COLOR_BGRA2BGR)
+        if arr.shape[2] > 3:
+            return np.ascontiguousarray(arr[:, :, :3])
+        return np.ascontiguousarray(arr)
+
+    def _grab_mss_bgr(self) -> np.ndarray:
+        """Grab the configured monitor via MSS and convert BGRA -> BGR with one retry."""
+        return self._ensure_bgr(self._grab_mss_raw())
+
     def _grab_raw_bgr(self) -> np.ndarray:
         """Capture raw BGR frame via DXGI (dxcam) if available, falling back to MSS."""
         if self._closed:
             raise RuntimeError("ScreenCapture instance has been closed.")
 
-        dxgi_frame = self._grab_dxgi_bgr()
+        dxgi_frame = self._grab_dxgi_bgr(copy_frame=True)
         if dxgi_frame is not None:
             return dxgi_frame
 
         return self._grab_mss_bgr()
+
+    @staticmethod
+    def _downscale_if_needed(
+        frame: np.ndarray, max_w: int, max_h: int
+    ) -> tuple[np.ndarray, bool]:
+        """Downscale frame proportionally if it exceeds (max_w, max_h). Returns (frame, was_resized)."""
+        h, w = frame.shape[:2]
+        if w > max_w or h > max_h:
+            scale = min(max_w / float(w), max_h / float(h))
+            new_w = max(1, int(round(w * scale)))
+            new_h = max(1, int(round(h * scale)))
+            return cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA), True
+        return frame, False
 
     def grab_frame(self) -> tuple[np.ndarray, float]:
         """Capture a BGR frame, downscaling proportionally if larger than max_width x max_height.
@@ -327,18 +355,24 @@ class ScreenCapture:
             Tuple of (bgr_frame, capture_ms).
         """
         t0 = time.perf_counter()
-        frame = self._grab_raw_bgr()
+        if self._closed:
+            raise RuntimeError("ScreenCapture instance has been closed.")
 
         with self._lock:
             max_w = self._max_width
             max_h = self._max_height
 
-        h, w = frame.shape[:2]
-        if w > max_w or h > max_h:
-            scale = min(max_w / float(w), max_h / float(h))
-            new_w = max(1, int(round(w * scale)))
-            new_h = max(1, int(round(h * scale)))
-            frame = cv2.resize(frame, (new_w, new_h), interpolation=cv2.INTER_AREA)
+        # Avoid copying the full-resolution DXGI buffer if we are about to downscale it,
+        # and downscale MSS BGRA before BGRA->BGR conversion to cut color-conversion work.
+        dxgi_frame = self._grab_dxgi_bgr(copy_frame=False)
+        if dxgi_frame is not None:
+            frame, resized = self._downscale_if_needed(dxgi_frame, max_w, max_h)
+            if not resized:
+                frame = dxgi_frame.copy()
+        else:
+            raw = self._grab_mss_raw()
+            raw, _ = self._downscale_if_needed(raw, max_w, max_h)
+            frame = self._ensure_bgr(raw)
 
         capture_ms = (time.perf_counter() - t0) * 1000.0
         return frame, capture_ms

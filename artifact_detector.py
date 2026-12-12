@@ -15,6 +15,7 @@ from config import AppConfig, ArtifactRegistry, Detection, setup_logging
 from detector import (
     TemporalConfirmationTracker,
     YOLOModelWrapper,
+    extract_zoom_roi,
     merge_overlapping_detections,
 )
 
@@ -48,6 +49,10 @@ class ArtifactDetector:
             bbox_ema_alpha=0.55,
             hold_missed_frames=1,
         )
+        self._known_cache_version: int = -1
+        self._cached_known_names: set[str] = set()
+        self._class_id_cache_key: tuple[int, int, int] | None = None
+        self._cached_artifact_ids: list[int] | None = None
 
     def update_config(self, config: AppConfig) -> None:
         self.config = config
@@ -60,21 +65,42 @@ class ArtifactDetector:
         self.tracker.reset()
 
     def _known_artifact_names(self) -> set[str]:
+        reg_ver = getattr(self.registry, "version", None)
+        if reg_ver is not None and reg_ver == self._known_cache_version:
+            return self._cached_known_names
         names = {n.strip().lower() for n in self.registry.get_class_names()}
-        return names | set(GENERIC_ARTIFACT_NAMES)
+        known = names | GENERIC_ARTIFACT_NAMES
+        if reg_ver is not None:
+            self._known_cache_version = reg_ver
+            self._cached_known_names = known
+        return known
 
     def _get_artifact_class_ids(self) -> list[int] | None:
+        model_ver = getattr(self.model_wrapper, "model_version", None)
+        reg_ver = getattr(self.registry, "version", None)
+        cache_key = (
+            (id(self.model_wrapper), int(model_ver), int(reg_ver))
+            if model_ver is not None and reg_ver is not None
+            else None
+        )
+        if cache_key is not None and cache_key == self._class_id_cache_key:
+            return self._cached_artifact_ids
+
         model_classes = self.model_wrapper.get_model_classes()
         if not model_classes:
-            return None
+            result: list[int] | None = None
+        else:
+            known = self._known_artifact_names()
+            result = [
+                cid
+                for cid, name in model_classes.items()
+                if name.strip().lower() in known
+            ]
 
-        known = self._known_artifact_names()
-        matched_ids = [
-            cid
-            for cid, name in model_classes.items()
-            if name.strip().lower() in known
-        ]
-        return matched_ids
+        if cache_key is not None:
+            self._class_id_cache_key = cache_key
+            self._cached_artifact_ids = result
+        return result
 
     def _is_valid_artifact_box(
         self,
@@ -133,10 +159,8 @@ class ArtifactDetector:
         hsv_outer = cv2.cvtColor(outer, cv2.COLOR_BGR2HSV)
         hsv_inner = cv2.cvtColor(inner, cv2.COLOR_BGR2HSV)
 
-        inner_v = float(np.mean(hsv_inner[:, :, 2]))
-        inner_s = float(np.mean(hsv_inner[:, :, 1]))
-        outer_v = float(np.mean(hsv_outer[:, :, 2]))
-        outer_s = float(np.mean(hsv_outer[:, :, 1]))
+        _, inner_s, inner_v, _ = cv2.mean(hsv_inner)
+        _, outer_s, outer_v, _ = cv2.mean(hsv_outer)
 
         v_diff = max(0.0, inner_v - outer_v) / 128.0
         s_diff = max(0.0, inner_s - outer_s) / 128.0
@@ -148,31 +172,13 @@ class ArtifactDetector:
     def _extract_zoom_roi(
         self, frame: np.ndarray
     ) -> tuple[np.ndarray, tuple[int, int, int, int], float, float]:
-        h, w = frame.shape[:2]
-        roi_ratio = float(np.clip(self.config.zoom_roi_ratio, 0.2, 0.9))
-        zoom_factor = float(np.clip(self.config.zoom_factor, 1.2, 4.0))
-
-        roi_w = max(32, int(round(w * roi_ratio)))
-        roi_h = max(32, int(round(h * roi_ratio)))
-        x1 = max(0, (w - roi_w) // 2)
-        y1 = max(0, (h - roi_h) // 2)
-        x2 = min(w, x1 + roi_w)
-        y2 = min(h, y1 + roi_h)
-
-        crop = frame[y1:y2, x1:x2]
-        actual_w = max(1, x2 - x1)
-        actual_h = max(1, y2 - y1)
-
-        target_w = int(round(actual_w * zoom_factor))
-        target_h = int(round(actual_h * zoom_factor))
-        max_dim = max(target_w, target_h)
-        if max_dim > self.MAX_ZOOM_DIMENSION:
-            cap_scale = self.MAX_ZOOM_DIMENSION / float(max_dim)
-            target_w = max(32, int(round(target_w * cap_scale)))
-            target_h = max(32, int(round(target_h * cap_scale)))
-
-        zoomed = cv2.resize(crop, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
-        return zoomed, (x1, y1, x2, y2), target_w / float(actual_w), target_h / float(actual_h)
+        return extract_zoom_roi(
+            frame,
+            zoom_roi_ratio=self.config.zoom_roi_ratio,
+            zoom_factor=self.config.zoom_factor,
+            max_dim=self.MAX_ZOOM_DIMENSION,
+            interpolation=cv2.INTER_LINEAR,
+        )
 
     def _raw_to_detections(
         self,
@@ -239,6 +245,39 @@ class ArtifactDetector:
 
         return results
 
+    def process_raw_predictions(
+        self,
+        full_preds: list[dict[str, Any]],
+        zoom_preds: list[dict[str, Any]] | None,
+        frame: np.ndarray,
+        now: float,
+        roi_offset: tuple[int, int] = (0, 0),
+        scale: tuple[float, float] = (1.0, 1.0),
+    ) -> tuple[list[Detection], int]:
+        """Convert precomputed full/zoom YOLO predictions into tracked artifact detections."""
+        known_names = self._known_artifact_names()
+        candidates = self._raw_to_detections(
+            full_preds, frame, known_names, source="full", now=now
+        )
+        if zoom_preds:
+            candidates.extend(
+                self._raw_to_detections(
+                    zoom_preds,
+                    frame,
+                    known_names,
+                    source="zoom",
+                    now=now,
+                    roi_offset=roi_offset,
+                    scale=scale,
+                )
+            )
+        merged = merge_overlapping_detections(
+            candidates,
+            iou_threshold=self.config.iou_threshold,
+            class_agnostic=False,
+        )
+        return self.tracker.update(merged)
+
     def detect(self, frame: np.ndarray) -> tuple[list[Detection], int]:
         """Detect artifacts on a BGR frame and return ``(confirmed_artifacts, unconfirmed_count)``."""
         if frame is None or frame.size == 0:
@@ -251,9 +290,7 @@ class ArtifactDetector:
             # Loaded model (e.g. COCO yolov8n.pt) has no artifact classes
             return [], 0
 
-        known_names = self._known_artifact_names()
         now = time.time()
-        candidates: list[Detection] = []
 
         # Pass 1: Full-frame scan
         full_preds = self.model_wrapper.predict(
@@ -262,13 +299,11 @@ class ArtifactDetector:
             imgsz=self.config.imgsz,
             classes=artifact_ids,
         )
-        candidates.extend(
-            self._raw_to_detections(
-                full_preds, frame, known_names, source="full", now=now
-            )
-        )
 
         # Pass 2: Zoomed center ROI for small ground artifacts
+        zoom_preds: list[dict[str, Any]] | None = None
+        roi_offset = (0, 0)
+        scale = (1.0, 1.0)
         if self.config.enable_zoom_scan:
             zoom_crop, (rx1, ry1, _rx2, _ry2), scale_x, scale_y = self._extract_zoom_roi(
                 frame
@@ -279,21 +314,14 @@ class ArtifactDetector:
                 imgsz=self.config.imgsz,
                 classes=artifact_ids,
             )
-            candidates.extend(
-                self._raw_to_detections(
-                    zoom_preds,
-                    frame,
-                    known_names,
-                    source="zoom",
-                    now=now,
-                    roi_offset=(rx1, ry1),
-                    scale=(scale_x, scale_y),
-                )
-            )
+            roi_offset = (rx1, ry1)
+            scale = (scale_x, scale_y)
 
-        merged = merge_overlapping_detections(
-            candidates,
-            iou_threshold=self.config.iou_threshold,
-            class_agnostic=False,
+        return self.process_raw_predictions(
+            full_preds,
+            zoom_preds,
+            frame,
+            now,
+            roi_offset=roi_offset,
+            scale=scale,
         )
-        return self.tracker.update(merged)

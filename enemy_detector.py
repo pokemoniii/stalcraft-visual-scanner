@@ -15,6 +15,7 @@ from config import AppConfig, Detection, setup_logging
 from detector import (
     TemporalConfirmationTracker,
     YOLOModelWrapper,
+    extract_zoom_roi,
     merge_overlapping_detections,
 )
 
@@ -69,6 +70,8 @@ class EnemyDetector:
         self._clahe = cv2.createCLAHE(clipLimit=2.4, tileGridSize=(8, 8))
         self._gamma_lut_cache: dict[int, np.ndarray] = {}
         self._frame_counter: int = 0
+        self._class_id_cache_key: tuple[int, int] | None = None
+        self._cached_enemy_ids: list[int] | None = None
 
     def update_config(self, config: AppConfig) -> None:
         self.config = config
@@ -101,12 +104,10 @@ class EnemyDetector:
             return frame
 
         lab = cv2.cvtColor(frame, cv2.COLOR_BGR2LAB)
-        l_channel, a_channel, b_channel = cv2.split(lab)
-        mean_l = float(np.mean(l_channel))
-
-        l_enhanced = self._clahe.apply(l_channel)
-        merged = cv2.merge((l_enhanced, a_channel, b_channel))
-        result = cv2.cvtColor(merged, cv2.COLOR_LAB2BGR)
+        l_view = lab[:, :, 0]
+        mean_l = float(cv2.mean(l_view)[0])
+        lab[:, :, 0] = self._clahe.apply(l_view)
+        result = cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
 
         # Apply gentle adaptive gamma boost when scene is dark (night / fog / bunker)
         if mean_l < 95.0:
@@ -117,27 +118,34 @@ class EnemyDetector:
         return result
 
     def _get_enemy_class_ids(self) -> list[int] | None:
+        model_ver = getattr(self.model_wrapper, "model_version", None)
+        cache_key = (id(self.model_wrapper), int(model_ver)) if model_ver is not None else None
+        if cache_key is not None and cache_key == self._class_id_cache_key:
+            return self._cached_enemy_ids
+
         model_classes = self.model_wrapper.get_model_classes()
         if not model_classes:
-            return None
+            result: list[int] | None = None
+        else:
+            custom_ids = [
+                cid
+                for cid, name in model_classes.items()
+                if name.strip().lower() in CUSTOM_ENEMY_CLASS_NAMES
+            ]
+            if custom_ids:
+                result = custom_ids
+            else:
+                fallback_ids = [
+                    cid
+                    for cid, name in model_classes.items()
+                    if name.strip().lower() in FALLBACK_ENEMY_CLASS_NAMES
+                ]
+                result = fallback_ids if fallback_ids else []
 
-        custom_ids = [
-            cid
-            for cid, name in model_classes.items()
-            if name.strip().lower() in CUSTOM_ENEMY_CLASS_NAMES
-        ]
-        if custom_ids:
-            return custom_ids
-
-        fallback_ids = [
-            cid
-            for cid, name in model_classes.items()
-            if name.strip().lower() in FALLBACK_ENEMY_CLASS_NAMES
-        ]
-        if fallback_ids:
-            return fallback_ids
-
-        return []
+        if cache_key is not None:
+            self._class_id_cache_key = cache_key
+            self._cached_enemy_ids = result
+        return result
 
     @staticmethod
     def _is_enemy_class_name(class_name: str) -> bool:
@@ -173,37 +181,15 @@ class EnemyDetector:
         self, frame: np.ndarray
     ) -> tuple[np.ndarray, tuple[int, int, int, int], float, float]:
         """Extract center ROI and upscale it for distant silhouette detection."""
-        h, w = frame.shape[:2]
-        roi_ratio = float(np.clip(self.config.zoom_roi_ratio, 0.2, 0.9))
         zoom_factor = float(np.clip(self.config.zoom_factor, 1.2, 4.0))
-
-        roi_w = max(32, int(round(w * roi_ratio)))
-        roi_h = max(32, int(round(h * roi_ratio)))
-        x1 = max(0, (w - roi_w) // 2)
-        y1 = max(0, (h - roi_h) // 2)
-        x2 = min(w, x1 + roi_w)
-        y2 = min(h, y1 + roi_h)
-
-        crop = frame[y1:y2, x1:x2]
-        actual_w = max(1, x2 - x1)
-        actual_h = max(1, y2 - y1)
-
-        target_w = int(round(actual_w * zoom_factor))
-        target_h = int(round(actual_h * zoom_factor))
-
-        # Cap upscaled ROI dimensions to protect RTX 3050 VRAM & RAM
-        max_dim = max(target_w, target_h)
-        if max_dim > self.MAX_ZOOM_DIMENSION:
-            cap_scale = self.MAX_ZOOM_DIMENSION / float(max_dim)
-            target_w = max(32, int(round(target_w * cap_scale)))
-            target_h = max(32, int(round(target_h * cap_scale)))
-
         interp = cv2.INTER_CUBIC if zoom_factor >= 2.0 else cv2.INTER_LINEAR
-        zoomed = cv2.resize(crop, (target_w, target_h), interpolation=interp)
-
-        scale_x = target_w / float(actual_w)
-        scale_y = target_h / float(actual_h)
-        return zoomed, (x1, y1, x2, y2), scale_x, scale_y
+        return extract_zoom_roi(
+            frame,
+            zoom_roi_ratio=self.config.zoom_roi_ratio,
+            zoom_factor=zoom_factor,
+            max_dim=self.MAX_ZOOM_DIMENSION,
+            interpolation=interp,
+        )
 
     def _raw_to_detections(
         self,
@@ -253,6 +239,39 @@ class EnemyDetector:
             )
         return results
 
+    def process_raw_predictions(
+        self,
+        full_preds: list[dict[str, Any]],
+        zoom_preds: list[dict[str, Any]] | None,
+        frame_w: int,
+        frame_h: int,
+        now: float,
+        roi_offset: tuple[int, int] = (0, 0),
+        scale: tuple[float, float] = (1.0, 1.0),
+    ) -> tuple[list[Detection], int]:
+        """Convert precomputed full/zoom YOLO predictions into tracked enemy detections."""
+        candidates = self._raw_to_detections(
+            full_preds, frame_w, frame_h, source="full", now=now
+        )
+        if zoom_preds:
+            candidates.extend(
+                self._raw_to_detections(
+                    zoom_preds,
+                    frame_w,
+                    frame_h,
+                    source="zoom",
+                    now=now,
+                    roi_offset=roi_offset,
+                    scale=scale,
+                )
+            )
+        merged = merge_overlapping_detections(
+            candidates,
+            iou_threshold=self.config.iou_threshold,
+            class_agnostic=True,
+        )
+        return self.tracker.update(merged)
+
     def detect(self, frame: np.ndarray) -> tuple[list[Detection], int]:
         """Detect enemies on a BGR frame and return ``(confirmed_enemies, unconfirmed_count)``."""
         if frame is None or frame.size == 0:
@@ -271,7 +290,6 @@ class EnemyDetector:
             else frame
         )
         now = time.time()
-        candidates: list[Detection] = []
 
         # Pass 1: Full-frame detection
         full_preds = self.model_wrapper.predict(
@@ -279,11 +297,6 @@ class EnemyDetector:
             conf=self.config.confidence_threshold,
             imgsz=self.config.imgsz,
             classes=enemy_ids,
-        )
-        candidates.extend(
-            self._raw_to_detections(
-                full_preds, frame_w, frame_h, source="full", now=now
-            )
         )
 
         # Pass 2: Zoomed center ROI for distant silhouettes
@@ -294,6 +307,9 @@ class EnemyDetector:
         )
         self._frame_counter += 1
 
+        zoom_preds: list[dict[str, Any]] | None = None
+        roi_offset = (0, 0)
+        scale = (1.0, 1.0)
         if run_zoom:
             zoom_crop, (rx1, ry1, _rx2, _ry2), scale_x, scale_y = self._extract_zoom_roi(
                 proc_frame
@@ -304,21 +320,15 @@ class EnemyDetector:
                 imgsz=self.config.imgsz,
                 classes=enemy_ids,
             )
-            candidates.extend(
-                self._raw_to_detections(
-                    zoom_preds,
-                    frame_w,
-                    frame_h,
-                    source="zoom",
-                    now=now,
-                    roi_offset=(rx1, ry1),
-                    scale=(scale_x, scale_y),
-                )
-            )
+            roi_offset = (rx1, ry1)
+            scale = (scale_x, scale_y)
 
-        merged = merge_overlapping_detections(
-            candidates,
-            iou_threshold=self.config.iou_threshold,
-            class_agnostic=True,
+        return self.process_raw_predictions(
+            full_preds,
+            zoom_preds,
+            frame_w,
+            frame_h,
+            now,
+            roi_offset=roi_offset,
+            scale=scale,
         )
-        return self.tracker.update(merged)

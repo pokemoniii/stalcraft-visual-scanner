@@ -25,7 +25,7 @@ import numpy as np
 # Application Metadata & Directory Paths
 # ---------------------------------------------------------------------------
 
-APP_VERSION: str = "1.0.8"
+APP_VERSION: str = "1.0.9"
 GITHUB_REPO: str = "pokemoniii/stalcraft-visual-scanner"
 
 if getattr(sys, "frozen", False):
@@ -297,17 +297,29 @@ class ArtifactRegistry:
         self._path: Path = Path(path) if path is not None else DEFAULT_ARTIFACTS_PATH
         self._lock = threading.RLock()
         self._classes: list[dict[str, Any]] = []
+        self._by_id: dict[str, dict[str, Any]] = {}
+        self._version: int = 0
         self.reload()
 
     @property
     def path(self) -> Path:
         return self._path
 
+    @property
+    def version(self) -> int:
+        """Monotonic counter incremented whenever the registry contents change."""
+        return self._version
+
+    def _rebuild_index_locked(self) -> None:
+        self._by_id = {str(item["id"]): item for item in self._classes}
+        self._version += 1
+
     def reload(self) -> None:
         """Load artifact classes from disk, initializing defaults if missing or invalid."""
         with self._lock:
             if not self._path.exists():
                 self._classes = copy.deepcopy(DEFAULT_ARTIFACT_CLASSES)
+                self._rebuild_index_locked()
                 self._save_locked()
                 return
 
@@ -341,6 +353,7 @@ class ArtifactRegistry:
                 )
                 self._classes = copy.deepcopy(DEFAULT_ARTIFACT_CLASSES)
                 self._save_locked()
+            self._rebuild_index_locked()
 
     def _save_locked(self) -> None:
         self._path.parent.mkdir(parents=True, exist_ok=True)
@@ -368,9 +381,9 @@ class ArtifactRegistry:
         if class_name == ENEMY_CLASS_NAME:
             return ENEMY_DISPLAY_NAME
         with self._lock:
-            for item in self._classes:
-                if item["id"] == class_name:
-                    return str(item["name"])
+            item = self._by_id.get(class_name)
+            if item is not None:
+                return str(item["name"])
         return class_name
 
     def get_color(self, class_name: str) -> tuple[int, int, int]:
@@ -378,10 +391,10 @@ class ArtifactRegistry:
         if class_name == ENEMY_CLASS_NAME:
             return ENEMY_COLOR_RGB
         with self._lock:
-            for item in self._classes:
-                if item["id"] == class_name:
-                    c = item["color"]
-                    return (int(c[0]), int(c[1]), int(c[2]))
+            item = self._by_id.get(class_name)
+            if item is not None:
+                c = item["color"]
+                return (int(c[0]), int(c[1]), int(c[2]))
         idx = abs(hash(class_name)) % len(_FALLBACK_PALETTE)
         return _FALLBACK_PALETTE[idx]
 
@@ -402,16 +415,19 @@ class ArtifactRegistry:
 
         with self._lock:
             rgb = _normalize_rgb(color, len(self._classes))
-            for item in self._classes:
-                if item["id"] == cid:
-                    item["name"] = name
-                    if color is not None:
-                        item["color"] = rgb
-                    self._save_locked()
-                    return copy.deepcopy(item)
+            existing = self._by_id.get(cid)
+            if existing is not None:
+                existing["name"] = name
+                if color is not None:
+                    existing["color"] = rgb
+                self._version += 1
+                self._save_locked()
+                return copy.deepcopy(existing)
 
             entry: dict[str, Any] = {"id": cid, "name": name, "color": rgb}
             self._classes.append(entry)
+            self._by_id[cid] = entry
+            self._version += 1
             self._save_locked()
             return copy.deepcopy(entry)
 
@@ -422,6 +438,7 @@ class ArtifactRegistry:
             before = len(self._classes)
             self._classes = [c for c in self._classes if c["id"] != cid]
             if len(self._classes) < before:
+                self._rebuild_index_locked()
                 self._save_locked()
                 return True
             return False

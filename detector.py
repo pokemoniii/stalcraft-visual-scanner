@@ -116,6 +116,42 @@ def _box_centroid(box: tuple[int, int, int, int]) -> tuple[float, float]:
     return (0.5 * (x1 + x2), 0.5 * (y1 + y2))
 
 
+def extract_zoom_roi(
+    frame: np.ndarray,
+    zoom_roi_ratio: float,
+    zoom_factor: float,
+    max_dim: int = 1280,
+    interpolation: int = cv2.INTER_LINEAR,
+) -> tuple[np.ndarray, tuple[int, int, int, int], float, float]:
+    """Extract center ROI and upscale it for distant/small target detection."""
+    h, w = frame.shape[:2]
+    roi_ratio = max(0.2, min(0.9, float(zoom_roi_ratio)))
+    z_factor = max(1.2, min(4.0, float(zoom_factor)))
+
+    roi_w = max(32, int(round(w * roi_ratio)))
+    roi_h = max(32, int(round(h * roi_ratio)))
+    x1 = max(0, (w - roi_w) // 2)
+    y1 = max(0, (h - roi_h) // 2)
+    x2 = min(w, x1 + roi_w)
+    y2 = min(h, y1 + roi_h)
+
+    crop = frame[y1:y2, x1:x2]
+    actual_w = max(1, x2 - x1)
+    actual_h = max(1, y2 - y1)
+
+    target_w = int(round(actual_w * z_factor))
+    target_h = int(round(actual_h * z_factor))
+
+    cur_max = max(target_w, target_h)
+    if cur_max > max_dim:
+        cap_scale = max_dim / float(cur_max)
+        target_w = max(32, int(round(target_w * cap_scale)))
+        target_h = max(32, int(round(target_h * cap_scale)))
+
+    zoomed = cv2.resize(crop, (target_w, target_h), interpolation=interpolation)
+    return zoomed, (x1, y1, x2, y2), target_w / float(actual_w), target_h / float(actual_h)
+
+
 def merge_overlapping_detections(
     detections: list[Detection],
     iou_threshold: float = 0.45,
@@ -237,12 +273,14 @@ class TemporalConfirmationTracker:
         pair_scores.sort(key=lambda item: item[0], reverse=True)
 
         active_this_frame: list[_TrackedObject] = []
+        active_track_ids: set[int] = set()
 
         for _score, track_id, det_idx in pair_scores:
             if track_id in matched_track_ids or det_idx in matched_det_indices:
                 continue
             matched_track_ids.add(track_id)
             matched_det_indices.add(det_idx)
+            active_track_ids.add(track_id)
 
             track = self._tracks[track_id]
             det = detections[det_idx]
@@ -305,12 +343,13 @@ class TemporalConfirmationTracker:
             )
             self._tracks[track_id] = track
             active_this_frame.append(track)
+            active_track_ids.add(track_id)
 
         # Age out unseen tracks; optionally hold recently confirmed tracks to avoid single-frame flicker
         expired_ids: list[int] = []
         held_confirmed: list[Detection] = []
         for track_id, track in self._tracks.items():
-            if track_id not in matched_track_ids and track not in active_this_frame:
+            if track_id not in active_track_ids:
                 track.age += 1
                 if track.age > self.max_track_age:
                     expired_ids.append(track_id)
@@ -359,6 +398,7 @@ class YOLOModelWrapper:
         self._use_fp16: bool = False
         self._model_path: str | None = None
         self._class_names: dict[int, str] = {}
+        self._model_version: int = 0
         self._lock = threading.RLock()
 
     @property
@@ -372,6 +412,10 @@ class YOLOModelWrapper:
     @property
     def device(self) -> str:
         return self._device
+
+    @property
+    def model_version(self) -> int:
+        return self._model_version
 
     def update_config(self, config: AppConfig) -> None:
         with self._lock:
@@ -582,20 +626,22 @@ class YOLOModelWrapper:
                 else:
                     self._class_names = {}
 
-                # Warmup pass on CUDA to prevent first-frame latency spike
-                if self._device.startswith("cuda"):
-                    dummy = np.zeros((320, 320, 3), dtype=np.uint8)
-                    with torch.inference_mode():
-                        model.predict(
-                            source=dummy,
-                            imgsz=320,
-                            device=self._device,
-                            half=self._use_fp16,
-                            verbose=False,
-                        )
+                # Warmup pass to initialize Ultralytics predictor & prevent first-frame latency spike
+                dummy = np.zeros((320, 320, 3), dtype=np.uint8)
+                warmup_kwargs: dict[str, Any] = {
+                    "source": dummy,
+                    "imgsz": self.config.imgsz,
+                    "device": self._device,
+                    "verbose": False,
+                }
+                if self._use_fp16:
+                    warmup_kwargs["half"] = True
+                with torch.inference_mode():
+                    model.predict(**warmup_kwargs)
 
                 self._model = model
                 self._model_path = resolved
+                self._model_version += 1
                 info = self.get_device_info()
                 msg = f"Модель загружена: {Path(resolved).name} [{info}]"
                 logger.info(msg)
@@ -631,17 +677,20 @@ class YOLOModelWrapper:
             try:
                 import torch
 
+                predict_kwargs: dict[str, Any] = {
+                    "source": frame,
+                    "conf": conf_val,
+                    "iou": float(self.config.iou_threshold),
+                    "imgsz": imgsz_val,
+                    "device": self._device,
+                    "classes": classes,
+                    "verbose": False,
+                }
+                if self._use_fp16:
+                    predict_kwargs["half"] = True
+
                 with torch.inference_mode():
-                    results = self._model.predict(
-                        source=frame,
-                        conf=conf_val,
-                        iou=float(self.config.iou_threshold),
-                        imgsz=imgsz_val,
-                        device=self._device,
-                        half=self._use_fp16,
-                        classes=classes,
-                        verbose=False,
-                    )
+                    results = self._model.predict(**predict_kwargs)
             except RuntimeError as exc:
                 logger.error("Ошибка инференса YOLO: %s", exc)
                 try:
@@ -665,9 +714,17 @@ class YOLOModelWrapper:
                 return outputs
 
             try:
-                xyxy_arr = boxes.xyxy.detach().cpu().numpy()
-                conf_arr = boxes.conf.detach().cpu().numpy()
-                cls_arr = boxes.cls.detach().cpu().numpy()
+                # Transfer [x1, y1, x2, y2, conf, cls] in a single GPU->CPU sync when available
+                raw_data = getattr(boxes, "data", None)
+                if raw_data is not None and raw_data.ndim == 2 and raw_data.shape[1] >= 6:
+                    data_np = raw_data.detach().cpu().numpy()
+                    xyxy_arr = data_np[:, :4]
+                    conf_arr = data_np[:, 4]
+                    cls_arr = data_np[:, 5]
+                else:
+                    xyxy_arr = boxes.xyxy.detach().cpu().numpy()
+                    conf_arr = boxes.conf.detach().cpu().numpy()
+                    cls_arr = boxes.cls.detach().cpu().numpy()
             except Exception:
                 return outputs
 
@@ -718,6 +775,7 @@ class YOLOModelWrapper:
                 self._model = None
             self._class_names.clear()
             self._model_path = None
+            self._model_version += 1
             gc.collect()
             try:
                 import torch
@@ -751,6 +809,7 @@ class VisualScannerEngine:
         self._lock = threading.RLock()
         self._last_frame_ts: float = 0.0
         self._ema_fps: float = 0.0
+        self._shared_frame_counter: int = 0
         self._label_pill_cache: OrderedDict[
             tuple[str, tuple[int, int, int]], np.ndarray
         ] = OrderedDict()
@@ -768,31 +827,123 @@ class VisualScannerEngine:
             self.enemy_detector.update_config(config)
             self.artifact_detector.update_config(config)
 
+    def _run_shared_detection(
+        self, frame: np.ndarray, now: float
+    ) -> tuple[list[Detection], int] | None:
+        """Run a single shared full+zoom YOLO pass when enemy and artifact detectors share inputs.
+
+        Returns None if detectors should fall back to independent execution (e.g., low-light
+        enhancement applies CLAHE only to enemy frames, or detectors use different wrappers).
+        """
+        wrapper = self.enemy_detector.model_wrapper
+        if wrapper is not self.artifact_detector.model_wrapper:
+            return None
+        if self.config.enable_low_light_enhance:
+            return None
+
+        enemy_ids = self.enemy_detector._get_enemy_class_ids()
+        artifact_ids = self.artifact_detector._get_artifact_class_ids()
+        if enemy_ids == [] or artifact_ids == []:
+            # At least one detector has no matching classes; let standard path short-circuit it.
+            return None
+
+        if enemy_ids is None or artifact_ids is None:
+            combined_classes: list[int] | None = None
+        else:
+            combined_classes = list(dict.fromkeys([*enemy_ids, *artifact_ids]))
+
+        frame_h, frame_w = frame.shape[:2]
+        full_preds = wrapper.predict(
+            frame,
+            conf=self.config.confidence_threshold,
+            imgsz=self.config.imgsz,
+            classes=combined_classes,
+        )
+
+        device_str = str(getattr(wrapper, "device", "cuda")).lower()
+        run_zoom = self.config.enable_zoom_scan and (
+            not device_str.startswith("cpu") or (self._shared_frame_counter % 2 == 0)
+        )
+        self._shared_frame_counter += 1
+        self.enemy_detector._frame_counter = self._shared_frame_counter
+
+        zoom_preds: list[dict[str, Any]] | None = None
+        roi_offset = (0, 0)
+        scale = (1.0, 1.0)
+        if run_zoom:
+            zoom_factor = float(np.clip(self.config.zoom_factor, 1.2, 4.0))
+            interp = cv2.INTER_CUBIC if zoom_factor >= 2.0 else cv2.INTER_LINEAR
+            zoom_crop, (rx1, ry1, _rx2, _ry2), scale_x, scale_y = extract_zoom_roi(
+                frame,
+                zoom_roi_ratio=self.config.zoom_roi_ratio,
+                zoom_factor=zoom_factor,
+                max_dim=self.enemy_detector.MAX_ZOOM_DIMENSION,
+                interpolation=interp,
+            )
+            zoom_preds = wrapper.predict(
+                zoom_crop,
+                conf=self.config.confidence_threshold,
+                imgsz=self.config.imgsz,
+                classes=combined_classes,
+            )
+            roi_offset = (rx1, ry1)
+            scale = (scale_x, scale_y)
+
+        enemies, unc_e = self.enemy_detector.process_raw_predictions(
+            full_preds,
+            zoom_preds,
+            frame_w,
+            frame_h,
+            now,
+            roi_offset=roi_offset,
+            scale=scale,
+        )
+        artifacts, unc_a = self.artifact_detector.process_raw_predictions(
+            full_preds,
+            zoom_preds,
+            frame,
+            now,
+            roi_offset=roi_offset,
+            scale=scale,
+        )
+        return [*enemies, *artifacts], unc_e + unc_a
+
     def process_frame(
-        self, frame: np.ndarray, capture_ms: float = 0.0
+        self,
+        frame: np.ndarray,
+        capture_ms: float = 0.0,
+        draw_preview: bool = True,
     ) -> ScanResult:
         """Run enabled detectors on a BGR frame and return annotated ScanResult."""
         with self._lock:
             t_start = time.perf_counter()
+            now = time.time()
             confirmed_all: list[Detection] = []
             unconfirmed_total = 0
 
             if frame is not None and frame.size > 0 and self.model_wrapper.is_loaded:
-                if self.config.detect_enemies:
-                    enemies, unc_e = self.enemy_detector.detect(frame)
-                    confirmed_all.extend(enemies)
-                    unconfirmed_total += unc_e
+                shared_res = None
+                if self.config.detect_enemies and self.config.detect_artifacts:
+                    shared_res = self._run_shared_detection(frame, now)
 
-                if self.config.detect_artifacts:
-                    artifacts, unc_a = self.artifact_detector.detect(frame)
-                    confirmed_all.extend(artifacts)
-                    unconfirmed_total += unc_a
+                if shared_res is not None:
+                    confirmed_all, unconfirmed_total = shared_res
+                else:
+                    if self.config.detect_enemies:
+                        enemies, unc_e = self.enemy_detector.detect(frame)
+                        confirmed_all.extend(enemies)
+                        unconfirmed_total += unc_e
 
-            inference_ms = (time.perf_counter() - t_start) * 1000.0
-            now = time.time()
+                    if self.config.detect_artifacts:
+                        artifacts, unc_a = self.artifact_detector.detect(frame)
+                        confirmed_all.extend(artifacts)
+                        unconfirmed_total += unc_a
+
+            t_end = time.perf_counter()
+            inference_ms = (t_end - t_start) * 1000.0
 
             if self._last_frame_ts > 0.0:
-                dt = max(now - self._last_frame_ts, 1e-4)
+                dt = max(t_end - self._last_frame_ts, 1e-4)
                 inst_fps = 1.0 / dt
                 self._ema_fps = (
                     inst_fps
@@ -802,11 +953,15 @@ class VisualScannerEngine:
             else:
                 total_ms = max(inference_ms + capture_ms, 1.0)
                 self._ema_fps = min(120.0, 1000.0 / total_ms)
-            self._last_frame_ts = now
+            self._last_frame_ts = t_end
 
-            annotated = self.draw_annotations(frame, confirmed_all)
+            out_frame = (
+                self.draw_annotations(frame, confirmed_all)
+                if draw_preview
+                else frame
+            )
             return ScanResult(
-                frame=annotated,
+                frame=out_frame,
                 detections=confirmed_all,
                 unconfirmed_count=unconfirmed_total,
                 fps=round(self._ema_fps, 1),
@@ -1008,6 +1163,7 @@ class VisualScannerEngine:
         with self._lock:
             self.enemy_detector.reset()
             self.artifact_detector.reset()
+            self._shared_frame_counter = 0
             self._last_frame_ts = 0.0
             self._ema_fps = 0.0
 

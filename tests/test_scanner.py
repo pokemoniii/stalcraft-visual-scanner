@@ -526,6 +526,13 @@ class TestVisualScannerEngine(unittest.TestCase):
             self.assertEqual(result.frame.shape, frame.shape)
             # Verify annotations actually modified pixels on the output frame
             self.assertGreater(int(np.sum(result.frame != frame)), 0)
+            # Shared inference pass should invoke predict once for both enemy & artifact classes
+            self.assertEqual(len(mock_model.predict_calls), 1)
+
+            # With draw_preview=False, detections are still returned without copying/drawing frame
+            result_no_draw = engine.process_frame(frame, capture_ms=1.5, draw_preview=False)
+            self.assertEqual(len(result_no_draw.detections), 2)
+            self.assertIs(result_no_draw.frame, frame)
 
 
 # ---------------------------------------------------------------------------

@@ -44,6 +44,19 @@ class RadarRenderer:
         self.size = max(120, int(size))
         self.fov_degrees = float(np.clip(fov_degrees, 30.0, 140.0))
         self.registry = artifact_registry
+        self._bg_cache_key: tuple[int, float] | None = None
+        self._bg_cache: np.ndarray | None = None
+
+    def _get_background(self) -> np.ndarray:
+        """Return cached static radar background for the current (size, fov_degrees)."""
+        key = (self.size, round(self.fov_degrees, 3))
+        if self._bg_cache is not None and self._bg_cache_key == key:
+            return self._bg_cache
+        bg = np.full((self.size, self.size, 3), self.BG_COLOR_BGR, dtype=np.uint8)
+        self._draw_background(bg)
+        self._bg_cache_key = key
+        self._bg_cache = bg
+        return bg
 
     def project_detection(
         self,
@@ -163,10 +176,7 @@ class RadarRenderer:
         frame_height: int,
     ) -> np.ndarray:
         """Render the 2D tactical radar as a ``(size, size, 3)`` uint8 BGR array."""
-        canvas = np.full(
-            (self.size, self.size, 3), self.BG_COLOR_BGR, dtype=np.uint8
-        )
-        self._draw_background(canvas)
+        canvas = self._get_background().copy()
 
         if frame_width <= 0 or frame_height <= 0 or not detections:
             return canvas
@@ -228,13 +238,17 @@ if _PYSIDE6_AVAILABLE:
                 artifact_registry=artifact_registry,
             )
             self._qimage: QImage | None = None
+            self._scaled_qimage: QImage | None = None
+            self._scaled_side: int = 0
+            self._last_was_empty: bool = False
             self.setMinimumSize(180, 180)
             self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
             self.clear()
 
         def set_fov(self, fov_degrees: float) -> None:
             self.renderer.fov_degrees = float(np.clip(fov_degrees, 30.0, 140.0))
-            self.update()
+            self._last_was_empty = False
+            self.clear()
 
         def _set_bgr_image(self, bgr: np.ndarray) -> None:
             rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
@@ -244,6 +258,8 @@ if _PYSIDE6_AVAILABLE:
             self._qimage = QImage(
                 rgb.data, w, h, bytes_per_line, QImage.Format_RGB888
             ).copy()
+            self._scaled_qimage = None
+            self._scaled_side = 0
             self.update()
 
         def update_detections(
@@ -252,10 +268,16 @@ if _PYSIDE6_AVAILABLE:
             frame_width: int,
             frame_height: int,
         ) -> None:
+            if not detections and self._last_was_empty:
+                return
+            self._last_was_empty = not detections
             radar_bgr = self.renderer.render(detections, frame_width, frame_height)
             self._set_bgr_image(radar_bgr)
 
         def clear(self) -> None:
+            if self._last_was_empty and self._qimage is not None:
+                return
+            self._last_was_empty = True
             radar_bgr = self.renderer.render([], 1280, 720)
             self._set_bgr_image(radar_bgr)
 
@@ -268,10 +290,12 @@ if _PYSIDE6_AVAILABLE:
                 side = min(self.width(), self.height())
                 x = (self.width() - side) // 2
                 y = (self.height() - side) // 2
-                scaled = self._qimage.scaled(
-                    side, side, Qt.KeepAspectRatio, Qt.SmoothTransformation
-                )
-                painter.drawImage(x, y, scaled)
+                if self._scaled_qimage is None or self._scaled_side != side:
+                    self._scaled_qimage = self._qimage.scaled(
+                        side, side, Qt.KeepAspectRatio, Qt.SmoothTransformation
+                    )
+                    self._scaled_side = side
+                painter.drawImage(x, y, self._scaled_qimage)
             painter.end()
 
 else:
