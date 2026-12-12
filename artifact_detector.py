@@ -45,6 +45,8 @@ class ArtifactDetector:
             max_track_age=config.max_track_age,
             iou_threshold=0.25,
             max_centroid_distance=75.0,
+            bbox_ema_alpha=0.55,
+            hold_missed_frames=1,
         )
 
     def update_config(self, config: AppConfig) -> None:

@@ -739,6 +739,9 @@ class OverlayWindow(QWidget):
         super().__init__(parent)
         self._registry = artifact_registry
         self._detections: list[Detection] = []
+        self._target_boxes: dict[tuple[str, int], tuple[Detection, tuple[float, float, float, float]]] = {}
+        self._display_boxes: dict[tuple[str, int], tuple[Detection, tuple[float, float, float, float]]] = {}
+        self._lerp_factor: float = 0.42
         self._frame_width: int = 1280
         self._frame_height: int = 720
 
@@ -756,6 +759,11 @@ class OverlayWindow(QWidget):
         self._label_font = QFont("Segoe UI", 10, QFont.Weight.Bold)
         self._badge_font = QFont("Consolas", 9, QFont.Weight.Bold)
 
+        # Smooth ~60 FPS interpolation timer (pauses automatically when idle)
+        self._anim_timer = QTimer(self)
+        self._anim_timer.setInterval(16)
+        self._anim_timer.timeout.connect(self._on_anim_tick)
+
     def _apply_exclude_from_capture(self) -> None:
         """Exclude this overlay window from MSS/BitBlt capture on Windows 10/11."""
         if sys.platform != "win32":
@@ -772,6 +780,10 @@ class OverlayWindow(QWidget):
     def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
         super().showEvent(event)
         self._apply_exclude_from_capture()
+
+    def hideEvent(self, event: object) -> None:  # noqa: N802
+        self._anim_timer.stop()
+        super().hideEvent(event)  # type: ignore[arg-type]
 
     def set_geometry_from_rect(
         self, left: int, top: int, width: int, height: int
@@ -848,21 +860,95 @@ class OverlayWindow(QWidget):
         # Headless/fallback geometry
         self.set_geometry_from_rect(0, 0, 1280, 720)
 
+    @staticmethod
+    def _detection_key(det: Detection, idx: int) -> tuple[str, int]:
+        if det.track_id >= 0:
+            return (det.category, int(det.track_id))
+        return (f"{det.category}_idx", idx)
+
     def update_detections(
         self,
         detections: list[Detection],
         frame_width: int,
         frame_height: int,
     ) -> None:
-        """Update detections and schedule repaint."""
+        """Update target detections and start smooth 60 FPS interpolation if needed."""
         self._detections = list(detections)
         self._frame_width = max(1, int(frame_width))
         self._frame_height = max(1, int(frame_height))
+
+        new_targets: dict[
+            tuple[str, int], tuple[Detection, tuple[float, float, float, float]]
+        ] = {}
+        for idx, det in enumerate(self._detections):
+            key = self._detection_key(det, idx)
+            x1, y1, x2, y2 = det.bbox
+            new_targets[key] = (det, (float(x1), float(y1), float(x2), float(y2)))
+
+        self._target_boxes = new_targets
+
+        # Drop vanished tracks immediately
+        for stale_key in [k for k in self._display_boxes if k not in new_targets]:
+            del self._display_boxes[stale_key]
+
+        needs_anim = False
+        for key, (det, tgt_coords) in new_targets.items():
+            if key not in self._display_boxes:
+                # Initialize brand-new tracks directly at target position (no jump from 0,0)
+                self._display_boxes[key] = (det, tgt_coords)
+            else:
+                _, cur_coords = self._display_boxes[key]
+                self._display_boxes[key] = (det, cur_coords)
+                if max(abs(t - c) for t, c in zip(tgt_coords, cur_coords)) > 0.5:
+                    needs_anim = True
+
+        if needs_anim and self.isVisible():
+            if not self._anim_timer.isActive():
+                self._anim_timer.start()
+        elif not new_targets:
+            self._anim_timer.stop()
+
+        self.update()
+
+    def _on_anim_tick(self) -> None:
+        """Interpolate displayed boxes smoothly toward target boxes at ~60 FPS."""
+        if not self.isVisible() or not self._target_boxes:
+            self._anim_timer.stop()
+            return
+
+        alpha = self._lerp_factor
+        max_delta = 0.0
+
+        for key, (det, tgt) in self._target_boxes.items():
+            if key not in self._display_boxes:
+                self._display_boxes[key] = (det, tgt)
+                continue
+            _, cur = self._display_boxes[key]
+            nxt = (
+                cur[0] + (tgt[0] - cur[0]) * alpha,
+                cur[1] + (tgt[1] - cur[1]) * alpha,
+                cur[2] + (tgt[2] - cur[2]) * alpha,
+                cur[3] + (tgt[3] - cur[3]) * alpha,
+            )
+            delta = max(abs(t - n) for t, n in zip(tgt, nxt))
+            if delta > max_delta:
+                max_delta = delta
+            if delta <= 0.5:
+                self._display_boxes[key] = (det, tgt)
+            else:
+                self._display_boxes[key] = (det, nxt)
+
+        if max_delta <= 0.5:
+            self._anim_timer.stop()
+
         self.update()
 
     def clear(self) -> None:
-        """Clear all drawn detections."""
+        """Clear all drawn detections and pause the animation timer."""
+        self._anim_timer.stop()
         self._detections.clear()
+        self._target_boxes.clear()
+        self._display_boxes.clear()
         self.update()
 
     def _color_for_detection(self, det: Detection) -> QColor:
@@ -895,15 +981,14 @@ class OverlayWindow(QWidget):
         painter.setPen(QColor(34, 197, 94))
         painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
 
-        if not self._detections:
+        if not self._display_boxes:
             painter.end()
             return
 
         painter.setFont(self._label_font)
         fm = QFontMetrics(self._label_font)
 
-        for det in self._detections:
-            rx1, ry1, rx2, ry2 = det.bbox
+        for det, (rx1, ry1, rx2, ry2) in self._display_boxes.values():
             x1 = max(0, min(w - 1, int(round(rx1 * scale_x))))
             y1 = max(0, min(h - 1, int(round(ry1 * scale_y))))
             x2 = max(x1 + 2, min(w, int(round(rx2 * scale_x))))
@@ -1595,7 +1680,11 @@ class MainWindow(QMainWindow):
         if result.frame is not None and result.frame.size > 0:
             h, w = result.frame.shape[:2]
             self._last_frame_shape = (w, h)
-            self.preview_widget.set_frame_bgr(result.frame)
+            skip_preview = self.isMinimized() or (
+                self.config.enable_overlay and not self.isActiveWindow()
+            )
+            if not skip_preview:
+                self.preview_widget.set_frame_bgr(result.frame)
             self.preview_info_label.setText(
                 f"Кадр: {w}×{h}  •  Захват: {result.capture_ms:.1f} мс"
             )

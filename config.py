@@ -25,7 +25,7 @@ import numpy as np
 # Application Metadata & Directory Paths
 # ---------------------------------------------------------------------------
 
-APP_VERSION: str = "1.0.7"
+APP_VERSION: str = "1.0.8"
 GITHUB_REPO: str = "pokemoniii/stalcraft-visual-scanner"
 
 if getattr(sys, "frozen", False):
@@ -141,7 +141,7 @@ class AppConfig:
     model_path: str = ""
     device: str = "auto"
     use_fp16: bool = True
-    imgsz: int = 640
+    imgsz: int = 512
     confidence_threshold: float = 0.35
     iou_threshold: float = 0.45
     target_fps: int = 30
@@ -152,7 +152,7 @@ class AppConfig:
     zoom_roi_ratio: float = 0.45
     enable_low_light_enhance: bool = False
     enable_overlay: bool = True
-    min_confirm_frames: int = 2
+    min_confirm_frames: int = 1
     max_track_age: int = 4
     monitor_index: int = 1
     max_capture_width: int = 1280

@@ -151,7 +151,8 @@ class TestConfigAndRegistry(unittest.TestCase):
             # Corrupt JSON should fall back cleanly to defaults
             cfg_path.write_text("{not valid json", encoding="utf-8")
             fallback = AppConfig.load(cfg_path)
-            self.assertEqual(fallback.imgsz, 640)
+            self.assertEqual(fallback.imgsz, 512)
+            self.assertEqual(fallback.min_confirm_frames, 1)
             self.assertEqual(fallback.device, "auto")
 
     def test_artifact_registry_dynamic_add_remove_persistence(self) -> None:

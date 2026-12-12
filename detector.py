@@ -9,10 +9,12 @@ from __future__ import annotations
 import gc
 import logging
 import math
+import os
 import shutil
 import sys
 import threading
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -47,6 +49,7 @@ ENEMY_COLOR_BGR: tuple[int, int, int] = (68, 68, 239)
 ZOOM_ROI_COLOR_BGR: tuple[int, int, int] = (248, 189, 56)  # cyan #38bdf8 -> BGR
 
 _FONT_CACHE: dict[int, Any] = {}
+_CPU_THREADS_CONFIGURED: bool = False
 
 
 def _get_pil_font(size: int = 14) -> Any | None:
@@ -170,11 +173,15 @@ class TemporalConfirmationTracker:
         max_track_age: int = 4,
         iou_threshold: float = 0.25,
         max_centroid_distance: float = 90.0,
+        bbox_ema_alpha: float = 0.55,
+        hold_missed_frames: int = 0,
     ) -> None:
         self.min_confirm_frames = max(1, int(min_confirm_frames))
         self.max_track_age = max(0, int(max_track_age))
         self.iou_threshold = float(iou_threshold)
         self.max_centroid_distance = float(max_centroid_distance)
+        self.bbox_ema_alpha = float(np.clip(bbox_ema_alpha, 0.05, 1.0))
+        self.hold_missed_frames = max(0, int(hold_missed_frames))
         self._tracks: dict[int, _TrackedObject] = {}
         self._next_track_id: int = 1
 
@@ -243,6 +250,15 @@ class TemporalConfirmationTracker:
             track.age = 0
             track.last_seen = now
 
+            # EMA bounding-box smoothing to eliminate frame-to-frame jitter
+            px1, py1, px2, py2 = track.detection.bbox
+            nx1, ny1, nx2, ny2 = det.bbox
+            a = self.bbox_ema_alpha
+            sx1 = int(round(a * nx1 + (1.0 - a) * px1))
+            sy1 = int(round(a * ny1 + (1.0 - a) * py1))
+            sx2 = max(sx1 + 1, int(round(a * nx2 + (1.0 - a) * px2)))
+            sy2 = max(sy1 + 1, int(round(a * ny2 + (1.0 - a) * py2)))
+
             is_confirmed = track.hits >= self.min_confirm_frames
             updated_det = Detection(
                 class_id=det.class_id,
@@ -250,7 +266,7 @@ class TemporalConfirmationTracker:
                 display_name=det.display_name,
                 category=det.category,
                 confidence=det.confidence,
-                bbox=det.bbox,
+                bbox=(sx1, sy1, sx2, sy2),
                 confirmed=is_confirmed,
                 hits=track.hits,
                 track_id=track_id,
@@ -290,13 +306,34 @@ class TemporalConfirmationTracker:
             self._tracks[track_id] = track
             active_this_frame.append(track)
 
-        # Age out unseen tracks
+        # Age out unseen tracks; optionally hold recently confirmed tracks to avoid single-frame flicker
         expired_ids: list[int] = []
+        held_confirmed: list[Detection] = []
         for track_id, track in self._tracks.items():
             if track_id not in matched_track_ids and track not in active_this_frame:
                 track.age += 1
                 if track.age > self.max_track_age:
                     expired_ids.append(track_id)
+                elif (
+                    self.hold_missed_frames > 0
+                    and track.age <= self.hold_missed_frames
+                    and track.detection.confirmed
+                ):
+                    decayed = Detection(
+                        class_id=track.detection.class_id,
+                        class_name=track.detection.class_name,
+                        display_name=track.detection.display_name,
+                        category=track.detection.category,
+                        confidence=round(track.detection.confidence * 0.92, 4),
+                        bbox=track.detection.bbox,
+                        confirmed=True,
+                        hits=track.hits,
+                        track_id=track_id,
+                        source=track.detection.source,
+                        timestamp=now,
+                    )
+                    track.detection = decayed
+                    held_confirmed.append(decayed)
         for track_id in expired_ids:
             del self._tracks[track_id]
 
@@ -307,6 +344,7 @@ class TemporalConfirmationTracker:
                 confirmed.append(track.detection)
             else:
                 unconfirmed_count += 1
+        confirmed.extend(held_confirmed)
 
         return confirmed, unconfirmed_count
 
@@ -330,6 +368,10 @@ class YOLOModelWrapper:
     @property
     def model_path(self) -> str | None:
         return self._model_path
+
+    @property
+    def device(self) -> str:
+        return self._device
 
     def update_config(self, config: AppConfig) -> None:
         with self._lock:
@@ -505,6 +547,16 @@ class YOLOModelWrapper:
                 self.config.use_fp16 and self._device.startswith("cuda")
             )
 
+            global _CPU_THREADS_CONFIGURED
+            if self._device == "cpu" and not _CPU_THREADS_CONFIGURED:
+                try:
+                    num_threads = max(2, min(8, (os.cpu_count() or 4) // 2))
+                    torch.set_num_threads(num_threads)
+                    _CPU_THREADS_CONFIGURED = True
+                    logger.info("PyTorch CPU threads set to %d", num_threads)
+                except Exception:
+                    pass
+
             try:
                 logger.info(
                     "Загрузка модели YOLO: %s (device=%s, fp16=%s)",
@@ -513,6 +565,13 @@ class YOLOModelWrapper:
                     self._use_fp16,
                 )
                 model = YOLO(resolved)
+
+                # Fuse Conv2d + BatchNorm2d layers for ~10-15% faster inference
+                if hasattr(model, "fuse") and callable(model.fuse):
+                    try:
+                        model.fuse()
+                    except Exception as fuse_exc:
+                        logger.debug("Model fuse skipped: %s", fuse_exc)
 
                 # Extract class names dictionary
                 raw_names = getattr(model, "names", None)
@@ -692,6 +751,10 @@ class VisualScannerEngine:
         self._lock = threading.RLock()
         self._last_frame_ts: float = 0.0
         self._ema_fps: float = 0.0
+        self._label_pill_cache: OrderedDict[
+            tuple[str, tuple[int, int, int]], np.ndarray
+        ] = OrderedDict()
+        self._label_pill_cache_max: int = 256
 
     def load_model(self, model_path: str | None = None) -> tuple[bool, str]:
         with self._lock:
@@ -812,6 +875,47 @@ class VisualScannerEngine:
             cv2.LINE_AA,
         )
 
+    def _get_cached_label_pill(
+        self,
+        label: str,
+        color_rgb: tuple[int, int, int],
+        font: Any,
+    ) -> np.ndarray:
+        """Render and cache a small BGR label pill via PIL (LRU capped at 256 entries)."""
+        key = (label, color_rgb)
+        cached = self._label_pill_cache.get(key)
+        if cached is not None:
+            self._label_pill_cache.move_to_end(key)
+            return cached
+
+        pad_x, pad_y = 6, 3
+        dummy_draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+        text_bbox = dummy_draw.textbbox((0, 0), label, font=font)
+        tw = max(1, int(text_bbox[2] - text_bbox[0]))
+        th = max(1, int(text_bbox[3] - text_bbox[1]))
+
+        pill_w = tw + 2 * pad_x
+        pill_h = th + 2 * pad_y
+        pill_img = Image.new("RGB", (pill_w, pill_h), (15, 20, 28))
+        draw = ImageDraw.Draw(pill_img)
+        draw.rectangle(
+            [0, 0, pill_w - 1, pill_h - 1],
+            outline=color_rgb,
+            width=1,
+        )
+        draw.text(
+            (pad_x - text_bbox[0], pad_y - text_bbox[1]),
+            label,
+            font=font,
+            fill=(240, 246, 252),
+        )
+        pill_bgr = cv2.cvtColor(np.asarray(pill_img), cv2.COLOR_RGB2BGR)
+
+        self._label_pill_cache[key] = pill_bgr
+        if len(self._label_pill_cache) > self._label_pill_cache_max:
+            self._label_pill_cache.popitem(last=False)
+        return pill_bgr
+
     def draw_annotations(
         self, frame: np.ndarray, detections: list[Detection]
     ) -> np.ndarray:
@@ -855,41 +959,25 @@ class VisualScannerEngine:
             label = f"{det.display_name} {pct}%{zoom_tag}"
             label_items.append((label, det.bbox, color_bgr))
 
-        # Render crisp Cyrillic-capable label pills via PIL if available
+        # Blit cached PIL label pills directly onto the BGR canvas (no full-frame conversion)
         font = _get_pil_font(14)
         if _PIL_AVAILABLE and font is not None:
-            rgb_img = Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
-            draw = ImageDraw.Draw(rgb_img)
-
-            for label, (x1, y1, x2, y2), color_bgr in label_items:
+            for label, (x1, y1, _x2, y2), color_bgr in label_items:
                 color_rgb = (color_bgr[2], color_bgr[1], color_bgr[0])
-                text_bbox = draw.textbbox((0, 0), label, font=font)
-                tw = text_bbox[2] - text_bbox[0]
-                th = text_bbox[3] - text_bbox[1]
-                pad_x, pad_y = 6, 3
+                patch = self._get_cached_label_pill(label, color_rgb, font)
+                ph, pw = patch.shape[:2]
 
-                pill_x1 = max(0, min(w - tw - 2 * pad_x, x1))
-                pill_y2 = y1 - 3
-                pill_y1 = pill_y2 - th - 2 * pad_y
+                pill_x1 = max(0, min(w - pw, x1))
+                pill_y1 = y1 - ph - 3
                 if pill_y1 < 0:
-                    pill_y1 = min(h - th - 2 * pad_y, y2 + 3)
-                    pill_y2 = pill_y1 + th + 2 * pad_y
-                pill_x2 = min(w, pill_x1 + tw + 2 * pad_x)
+                    pill_y1 = min(max(0, h - ph), y2 + 3)
+                pill_x2 = min(w, pill_x1 + pw)
+                pill_y2 = min(h, pill_y1 + ph)
 
-                draw.rectangle(
-                    [pill_x1, pill_y1, pill_x2, pill_y2],
-                    fill=(15, 20, 28),
-                    outline=color_rgb,
-                    width=1,
-                )
-                draw.text(
-                    (pill_x1 + pad_x, pill_y1 + pad_y - 1),
-                    label,
-                    font=font,
-                    fill=(240, 246, 252),
-                )
-
-            canvas = cv2.cvtColor(np.asarray(rgb_img), cv2.COLOR_RGB2BGR)
+                dst_w = pill_x2 - pill_x1
+                dst_h = pill_y2 - pill_y1
+                if dst_w > 0 and dst_h > 0:
+                    canvas[pill_y1:pill_y2, pill_x1:pill_x2] = patch[:dst_h, :dst_w]
         else:
             for label, (x1, y1, _x2, y2), color_bgr in label_items:
                 ascii_label = label.encode("ascii", errors="ignore").decode("ascii").strip()

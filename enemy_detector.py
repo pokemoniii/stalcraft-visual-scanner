@@ -63,9 +63,12 @@ class EnemyDetector:
             max_track_age=config.max_track_age,
             iou_threshold=0.25,
             max_centroid_distance=95.0,
+            bbox_ema_alpha=0.55,
+            hold_missed_frames=1,
         )
         self._clahe = cv2.createCLAHE(clipLimit=2.4, tileGridSize=(8, 8))
         self._gamma_lut_cache: dict[int, np.ndarray] = {}
+        self._frame_counter: int = 0
 
     def update_config(self, config: AppConfig) -> None:
         self.config = config
@@ -76,6 +79,7 @@ class EnemyDetector:
 
     def reset(self) -> None:
         self.tracker.reset()
+        self._frame_counter = 0
 
     def _get_gamma_lut(self, gamma: float) -> np.ndarray:
         key = int(round(gamma * 100))
@@ -283,7 +287,14 @@ class EnemyDetector:
         )
 
         # Pass 2: Zoomed center ROI for distant silhouettes
-        if self.config.enable_zoom_scan:
+        # On CPU, run secondary zoom pass every 2nd frame (+40-50% FPS with tracker hold/smoothing)
+        device_str = str(getattr(self.model_wrapper, "device", "cuda")).lower()
+        run_zoom = self.config.enable_zoom_scan and (
+            not device_str.startswith("cpu") or (self._frame_counter % 2 == 0)
+        )
+        self._frame_counter += 1
+
+        if run_zoom:
             zoom_crop, (rx1, ry1, _rx2, _ry2), scale_x, scale_y = self._extract_zoom_roi(
                 proc_frame
             )
