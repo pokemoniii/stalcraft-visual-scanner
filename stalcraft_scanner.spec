@@ -1,0 +1,128 @@
+# -*- mode: python ; coding: utf-8 -*-
+"""PyInstaller spec for STALCRAFT X VISUAL SCANNER (--onefile Windows GUI)."""
+
+from pathlib import Path
+from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+
+PROJECT_DIR = Path(SPECPATH).resolve()
+
+# Collect Ultralytics YAML configs and assets required at runtime
+datas = collect_data_files("ultralytics")
+
+hiddenimports = [
+    # Local application modules
+    "config",
+    "screen_capture",
+    "detector",
+    "enemy_detector",
+    "artifact_detector",
+    "radar",
+    "training",
+    "interface",
+    # Core CV / GUI / System dependencies
+    "PySide6.QtCore",
+    "PySide6.QtGui",
+    "PySide6.QtWidgets",
+    "cv2",
+    "mss",
+    "mss.windows",
+    "PIL",
+    "PIL.Image",
+    "yaml",
+    "psutil",
+    "torch",
+    "torchvision",
+    "pynvml",
+    # Ultralytics YOLO runtime modules
+    "ultralytics",
+    "ultralytics.models",
+    "ultralytics.models.yolo",
+    "ultralytics.models.yolo.detect",
+    "ultralytics.nn",
+    "ultralytics.nn.tasks",
+    "ultralytics.nn.modules",
+    "ultralytics.utils",
+    "ultralytics.engine",
+    "ultralytics.engine.predictor",
+    "ultralytics.engine.trainer",
+    "ultralytics.data",
+]
+hiddenimports += collect_submodules("ultralytics.nn.modules")
+
+excludes = [
+    # Unused stdlib / test / notebook tooling
+    "tkinter",
+    "_tkinter",
+    "matplotlib.tests",
+    "scipy.tests",
+    "numpy.tests",
+    "pytest",
+    "IPython",
+    "jupyter",
+    "notebook",
+    "tensorboard",
+    "tensorflow",
+    "keras",
+    "jax",
+    # Unused heavy PySide6 modules (keeps .exe compact)
+    "PySide6.QtWebEngine",
+    "PySide6.QtWebEngineCore",
+    "PySide6.QtWebEngineWidgets",
+    "PySide6.QtQml",
+    "PySide6.QtQuick",
+    "PySide6.QtQuick3D",
+    "PySide6.Qt3DCore",
+    "PySide6.Qt3DRender",
+    "PySide6.QtMultimedia",
+    "PySide6.QtMultimediaWidgets",
+    "PySide6.QtCharts",
+    "PySide6.QtDataVisualization",
+    "PySide6.QtPdf",
+    "PySide6.QtSql",
+    "PySide6.QtDesigner",
+    "PySide6.QtBluetooth",
+    "PySide6.QtNfc",
+    "PySide6.QtPositioning",
+    "PySide6.QtRemoteObjects",
+    "PySide6.QtSensors",
+    "PySide6.QtSerialPort",
+    "PySide6.QtWebChannel",
+    "PySide6.QtWebSockets",
+]
+
+a = Analysis(
+    [str(PROJECT_DIR / "app.py")],
+    pathex=[str(PROJECT_DIR)],
+    binaries=[],
+    datas=datas,
+    hiddenimports=hiddenimports,
+    hookspath=[],
+    hooksconfig={},
+    runtime_hooks=[],
+    excludes=excludes,
+    noarchive=False,
+    optimize=0,
+)
+
+pyz = PYZ(a.pure)
+
+exe = EXE(
+    pyz,
+    a.scripts,
+    a.binaries,
+    a.datas,
+    [],
+    name="STALCRAFT_Visual_Scanner",
+    debug=False,
+    bootloader_ignore_signals=False,
+    strip=False,
+    upx=False,
+    upx_exclude=[],
+    runtime_tmpdir=None,
+    console=False,
+    disable_windowed_traceback=False,
+    argv_emulation=False,
+    target_arch=None,
+    codesign_identity=None,
+    entitlements_file=None,
+)

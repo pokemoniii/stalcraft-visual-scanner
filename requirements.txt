@@ -1,0 +1,24 @@
+# STALCRAFT X VISUAL SCANNER - Python 3.11+ (Windows 11, RTX 3050 8 GB)
+#
+# IMPORTANT: Install CUDA-enabled PyTorch FIRST before installing this file:
+#   pip install torch torchvision --index-url https://download.pytorch.org/whl/cu121
+#
+# Then install the remaining dependencies:
+#   pip install -r requirements.txt
+
+# Core Computer Vision & YOLOv8
+ultralytics>=8.2.0,<9.0.0
+opencv-python>=4.9.0,<5.0.0
+numpy>=1.26.0,<2.0.0
+Pillow>=10.2.0,<11.0.0
+PyYAML>=6.0.1,<7.0.0
+
+# High-FPS Windows Screen Capture (visible pixels only)
+mss>=9.0.1,<10.0.0
+
+# Desktop GUI (Dark Tactical HUD)
+PySide6>=6.6.0,<7.0.0
+
+# System & NVIDIA GPU Telemetry (nvidia-ml-py provides the `pynvml` module)
+psutil>=5.9.8,<7.0.0
+nvidia-ml-py>=12.535.0

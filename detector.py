@@ -1,0 +1,832 @@
+"""Core YOLO model wrapper, temporal confirmation tracker, and scanner engine.
+
+STALCRAFT X VISUAL SCANNER — pure computer-vision screen analyzer.
+Operates strictly on visible screen pixels (BGR numpy arrays).
+"""
+
+from __future__ import annotations
+
+import gc
+import logging
+import math
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import cv2
+import numpy as np
+
+from config import (
+    MODELS_DIR,
+    AppConfig,
+    ArtifactRegistry,
+    Detection,
+    ScanResult,
+    setup_logging,
+)
+
+if TYPE_CHECKING:
+    from artifact_detector import ArtifactDetector
+    from enemy_detector import EnemyDetector
+
+try:
+    from PIL import Image, ImageDraw, ImageFont
+
+    _PIL_AVAILABLE = True
+except ImportError:
+    _PIL_AVAILABLE = False
+
+logger = setup_logging("stalcraft_scanner.detector")
+
+# Default BGR color for confirmed enemy boxes (crimson #ef4444 -> BGR)
+ENEMY_COLOR_BGR: tuple[int, int, int] = (68, 68, 239)
+ZOOM_ROI_COLOR_BGR: tuple[int, int, int] = (248, 189, 56)  # cyan #38bdf8 -> BGR
+
+_FONT_CACHE: dict[int, Any] = {}
+
+
+def _get_pil_font(size: int = 14) -> Any | None:
+    """Load a Cyrillic-capable TrueType font for crisp HUD labels, cached by size."""
+    if not _PIL_AVAILABLE:
+        return None
+    if size in _FONT_CACHE:
+        return _FONT_CACHE[size]
+
+    candidate_paths = [
+        r"C:\Windows\Fonts\segoeui.ttf",
+        r"C:\Windows\Fonts\arial.ttf",
+        r"C:\Windows\Fonts\tahoma.ttf",
+        r"C:\Windows\Fonts\consola.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ]
+    for font_path in candidate_paths:
+        if Path(font_path).is_file():
+            try:
+                font = ImageFont.truetype(font_path, size=size)
+                _FONT_CACHE[size] = font
+                return font
+            except OSError:
+                continue
+
+    try:
+        font = ImageFont.load_default()
+        _FONT_CACHE[size] = font
+        return font
+    except Exception:
+        _FONT_CACHE[size] = None
+        return None
+
+
+def compute_iou(
+    box_a: tuple[int, int, int, int],
+    box_b: tuple[int, int, int, int],
+) -> float:
+    """Compute Intersection-over-Union (IoU) between two (x1, y1, x2, y2) boxes."""
+    ax1, ay1, ax2, ay2 = box_a
+    bx1, by1, bx2, by2 = box_b
+
+    inter_x1 = max(ax1, bx1)
+    inter_y1 = max(ay1, by1)
+    inter_x2 = min(ax2, bx2)
+    inter_y2 = min(ay2, by2)
+
+    inter_w = max(0, inter_x2 - inter_x1)
+    inter_h = max(0, inter_y2 - inter_y1)
+    inter_area = inter_w * inter_h
+    if inter_area <= 0:
+        return 0.0
+
+    area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
+    area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
+    union = area_a + area_b - inter_area
+    if union <= 0:
+        return 0.0
+    return float(inter_area) / float(union)
+
+
+def _box_centroid(box: tuple[int, int, int, int]) -> tuple[float, float]:
+    x1, y1, x2, y2 = box
+    return (0.5 * (x1 + x2), 0.5 * (y1 + y2))
+
+
+def merge_overlapping_detections(
+    detections: list[Detection],
+    iou_threshold: float = 0.45,
+    class_agnostic: bool = False,
+) -> list[Detection]:
+    """Apply Non-Maximum Suppression to fuse full-frame and zoomed-crop detections.
+
+    Keeps highest-confidence boxes and removes duplicate overlapping predictions.
+    """
+    if len(detections) <= 1:
+        return list(detections)
+
+    sorted_dets = sorted(detections, key=lambda d: d.confidence, reverse=True)
+    kept: list[Detection] = []
+
+    for candidate in sorted_dets:
+        is_duplicate = False
+        for existing in kept:
+            same_group = (
+                class_agnostic
+                or candidate.class_name == existing.class_name
+                or (candidate.category == "enemy" and existing.category == "enemy")
+            )
+            if not same_group:
+                continue
+            if compute_iou(candidate.bbox, existing.bbox) >= iou_threshold:
+                is_duplicate = True
+                break
+        if not is_duplicate:
+            kept.append(candidate)
+
+    return kept
+
+
+@dataclass
+class _TrackedObject:
+    track_id: int
+    detection: Detection
+    hits: int = 1
+    age: int = 0
+    last_seen: float = 0.0
+
+
+class TemporalConfirmationTracker:
+    """Lightweight IoU + centroid-distance multi-frame confirmation tracker.
+
+    A detection is marked ``confirmed=True`` ONLY once it has been matched across
+    at least ``min_confirm_frames`` frames, preventing single-frame false positives
+    from reaching the HUD or radar.
+    """
+
+    def __init__(
+        self,
+        min_confirm_frames: int = 2,
+        max_track_age: int = 4,
+        iou_threshold: float = 0.25,
+        max_centroid_distance: float = 90.0,
+    ) -> None:
+        self.min_confirm_frames = max(1, int(min_confirm_frames))
+        self.max_track_age = max(0, int(max_track_age))
+        self.iou_threshold = float(iou_threshold)
+        self.max_centroid_distance = float(max_centroid_distance)
+        self._tracks: dict[int, _TrackedObject] = {}
+        self._next_track_id: int = 1
+
+    def update_params(
+        self,
+        min_confirm_frames: int | None = None,
+        max_track_age: int | None = None,
+    ) -> None:
+        if min_confirm_frames is not None:
+            self.min_confirm_frames = max(1, int(min_confirm_frames))
+        if max_track_age is not None:
+            self.max_track_age = max(0, int(max_track_age))
+
+    def reset(self) -> None:
+        self._tracks.clear()
+        self._next_track_id = 1
+
+    def update(self, detections: list[Detection]) -> tuple[list[Detection], int]:
+        """Update tracker with current frame detections.
+
+        Returns:
+            ``(confirmed_detections, unconfirmed_count)`` where
+            ``confirmed_detections`` contains ONLY detections with
+            ``hits >= min_confirm_frames`` (and ``confirmed=True``).
+        """
+        now = time.time()
+        matched_track_ids: set[int] = set()
+        matched_det_indices: set[int] = set()
+
+        # Build candidate (score, track_id, det_idx) pairs sorted best-first
+        pair_scores: list[tuple[float, int, int]] = []
+        for track_id, track in self._tracks.items():
+            t_cx, t_cy = _box_centroid(track.detection.bbox)
+            tw = max(1, track.detection.bbox[2] - track.detection.bbox[0])
+            th = max(1, track.detection.bbox[3] - track.detection.bbox[1])
+            adaptive_dist = max(self.max_centroid_distance, 0.75 * math.hypot(tw, th))
+
+            for det_idx, det in enumerate(detections):
+                if det.category != track.detection.category:
+                    continue
+                if det.category == "artifact" and det.class_name != track.detection.class_name:
+                    continue
+
+                iou = compute_iou(track.detection.bbox, det.bbox)
+                d_cx, d_cy = _box_centroid(det.bbox)
+                dist = math.hypot(t_cx - d_cx, t_cy - d_cy)
+
+                if iou >= self.iou_threshold or dist <= adaptive_dist:
+                    dist_score = max(0.0, 1.0 - dist / max(adaptive_dist, 1.0))
+                    score = iou * 2.0 + dist_score
+                    pair_scores.append((score, track_id, det_idx))
+
+        pair_scores.sort(key=lambda item: item[0], reverse=True)
+
+        active_this_frame: list[_TrackedObject] = []
+
+        for _score, track_id, det_idx in pair_scores:
+            if track_id in matched_track_ids or det_idx in matched_det_indices:
+                continue
+            matched_track_ids.add(track_id)
+            matched_det_indices.add(det_idx)
+
+            track = self._tracks[track_id]
+            det = detections[det_idx]
+            track.hits += 1
+            track.age = 0
+            track.last_seen = now
+
+            is_confirmed = track.hits >= self.min_confirm_frames
+            updated_det = Detection(
+                class_id=det.class_id,
+                class_name=det.class_name,
+                display_name=det.display_name,
+                category=det.category,
+                confidence=det.confidence,
+                bbox=det.bbox,
+                confirmed=is_confirmed,
+                hits=track.hits,
+                track_id=track_id,
+                source=det.source,
+                timestamp=det.timestamp or now,
+            )
+            track.detection = updated_det
+            active_this_frame.append(track)
+
+        # Register unmatched detections as new tracks
+        for det_idx, det in enumerate(detections):
+            if det_idx in matched_det_indices:
+                continue
+            track_id = self._next_track_id
+            self._next_track_id += 1
+            is_confirmed = 1 >= self.min_confirm_frames
+            new_det = Detection(
+                class_id=det.class_id,
+                class_name=det.class_name,
+                display_name=det.display_name,
+                category=det.category,
+                confidence=det.confidence,
+                bbox=det.bbox,
+                confirmed=is_confirmed,
+                hits=1,
+                track_id=track_id,
+                source=det.source,
+                timestamp=det.timestamp or now,
+            )
+            track = _TrackedObject(
+                track_id=track_id,
+                detection=new_det,
+                hits=1,
+                age=0,
+                last_seen=now,
+            )
+            self._tracks[track_id] = track
+            active_this_frame.append(track)
+
+        # Age out unseen tracks
+        expired_ids: list[int] = []
+        for track_id, track in self._tracks.items():
+            if track_id not in matched_track_ids and track not in active_this_frame:
+                track.age += 1
+                if track.age > self.max_track_age:
+                    expired_ids.append(track_id)
+        for track_id in expired_ids:
+            del self._tracks[track_id]
+
+        confirmed: list[Detection] = []
+        unconfirmed_count = 0
+        for track in active_this_frame:
+            if track.detection.confirmed:
+                confirmed.append(track.detection)
+            else:
+                unconfirmed_count += 1
+
+        return confirmed, unconfirmed_count
+
+
+class YOLOModelWrapper:
+    """Wrapper around Ultralytics YOLOv8 optimized for RTX 3050 (8 GB VRAM, FP16)."""
+
+    def __init__(self, config: AppConfig) -> None:
+        self.config = config
+        self._model: Any = None
+        self._device: str = "cpu"
+        self._use_fp16: bool = False
+        self._model_path: str | None = None
+        self._class_names: dict[int, str] = {}
+        self._lock = threading.RLock()
+
+    @property
+    def is_loaded(self) -> bool:
+        return self._model is not None
+
+    @property
+    def model_path(self) -> str | None:
+        return self._model_path
+
+    def update_config(self, config: AppConfig) -> None:
+        with self._lock:
+            self.config = config
+            self._use_fp16 = bool(
+                config.use_fp16 and self._device.startswith("cuda")
+            )
+
+    def _resolve_device(self) -> str:
+        requested = (self.config.device or "auto").strip().lower()
+        try:
+            import torch
+
+            cuda_ok = bool(torch.cuda.is_available())
+        except Exception:
+            cuda_ok = False
+
+        if requested in ("auto", ""):
+            return "cuda:0" if cuda_ok else "cpu"
+        if requested.startswith("cuda"):
+            if cuda_ok:
+                return requested if ":" in requested else "cuda:0"
+            logger.warning("CUDA запрошена (%s), но недоступна — переход на CPU.", requested)
+            return "cpu"
+        return "cpu"
+
+    def _resolve_model_path(self, model_path: str | None = None) -> tuple[str, bool]:
+        """Return ``(resolved_path, is_explicit_user_file)``."""
+        if model_path and str(model_path).strip():
+            return str(model_path).strip(), True
+
+        if self.config.model_path and str(self.config.model_path).strip():
+            cfg_path = Path(self.config.model_path)
+            if cfg_path.is_file():
+                return str(cfg_path), True
+
+        best_custom = MODELS_DIR / "stalcraft_best.pt"
+        if best_custom.is_file():
+            return str(best_custom), False
+
+        local_nano = MODELS_DIR / "yolov8n.pt"
+        if local_nano.is_file():
+            return str(local_nano), False
+
+        return "yolov8n.pt", False
+
+    def load_model(self, model_path: str | None = None) -> tuple[bool, str]:
+        """Load a YOLOv8 ``.pt`` model with CUDA/FP16 support and warmup pass."""
+        with self._lock:
+            self.unload()
+
+            try:
+                import torch
+                from ultralytics import YOLO
+            except ImportError as exc:
+                msg = f"Не установлены зависимости PyTorch / Ultralytics: {exc}"
+                logger.error(msg)
+                return False, msg
+
+            resolved, is_explicit = self._resolve_model_path(model_path)
+            resolved_p = Path(resolved)
+
+            # Standard hub weights like "yolov8n.pt" may be auto-downloaded by Ultralytics
+            is_builtin_hub = resolved_p.name.lower() in {
+                "yolov8n.pt",
+                "yolov8s.pt",
+                "yolov8m.pt",
+                "yolo11n.pt",
+            } and not resolved_p.is_absolute()
+
+            if is_explicit and not is_builtin_hub and not resolved_p.is_file():
+                msg = f"Файл модели не найден: {resolved}"
+                logger.error(msg)
+                return False, msg
+
+            self._device = self._resolve_device()
+            self._use_fp16 = bool(
+                self.config.use_fp16 and self._device.startswith("cuda")
+            )
+
+            try:
+                logger.info(
+                    "Загрузка модели YOLO: %s (device=%s, fp16=%s)",
+                    resolved,
+                    self._device,
+                    self._use_fp16,
+                )
+                model = YOLO(resolved)
+
+                # Extract class names dictionary
+                raw_names = getattr(model, "names", None)
+                if isinstance(raw_names, dict):
+                    self._class_names = {int(k): str(v) for k, v in raw_names.items()}
+                elif isinstance(raw_names, (list, tuple)):
+                    self._class_names = {i: str(v) for i, v in enumerate(raw_names)}
+                else:
+                    self._class_names = {}
+
+                # Warmup pass on CUDA to prevent first-frame latency spike
+                if self._device.startswith("cuda"):
+                    dummy = np.zeros((320, 320, 3), dtype=np.uint8)
+                    with torch.inference_mode():
+                        model.predict(
+                            source=dummy,
+                            imgsz=320,
+                            device=self._device,
+                            half=self._use_fp16,
+                            verbose=False,
+                        )
+
+                self._model = model
+                self._model_path = resolved
+                info = self.get_device_info()
+                msg = f"Модель загружена: {Path(resolved).name} [{info}]"
+                logger.info(msg)
+                return True, msg
+            except Exception as exc:
+                logger.exception("Ошибка загрузки модели %s: %s", resolved, exc)
+                self.unload()
+                return False, f"Ошибка загрузки модели ({Path(resolved).name}): {exc}"
+
+    def predict(
+        self,
+        frame: np.ndarray,
+        conf: float | None = None,
+        imgsz: int | None = None,
+        classes: list[int] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Run YOLO inference on a BGR numpy frame and return normalized dicts."""
+        with self._lock:
+            if self._model is None or frame is None or frame.size == 0:
+                return []
+
+            h, w = frame.shape[:2]
+            if h == 0 or w == 0:
+                return []
+
+            conf_val = (
+                float(self.config.confidence_threshold)
+                if conf is None
+                else float(conf)
+            )
+            imgsz_val = int(self.config.imgsz) if imgsz is None else int(imgsz)
+
+            try:
+                import torch
+
+                with torch.inference_mode():
+                    results = self._model.predict(
+                        source=frame,
+                        conf=conf_val,
+                        iou=float(self.config.iou_threshold),
+                        imgsz=imgsz_val,
+                        device=self._device,
+                        half=self._use_fp16,
+                        classes=classes,
+                        verbose=False,
+                    )
+            except RuntimeError as exc:
+                logger.error("Ошибка инференса YOLO: %s", exc)
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        torch.cuda.empty_cache()
+                except Exception:
+                    pass
+                return []
+            except Exception as exc:
+                logger.error("Непредвиденная ошибка инференса YOLO: %s", exc)
+                return []
+
+            outputs: list[dict[str, Any]] = []
+            if not results:
+                return outputs
+
+            boxes = getattr(results[0], "boxes", None)
+            if boxes is None or len(boxes) == 0:
+                return outputs
+
+            try:
+                xyxy_arr = boxes.xyxy.detach().cpu().numpy()
+                conf_arr = boxes.conf.detach().cpu().numpy()
+                cls_arr = boxes.cls.detach().cpu().numpy()
+            except Exception:
+                return outputs
+
+            for xyxy, score, cls_raw in zip(xyxy_arr, conf_arr, cls_arr):
+                x1 = max(0, min(w - 1, int(round(float(xyxy[0])))))
+                y1 = max(0, min(h - 1, int(round(float(xyxy[1])))))
+                x2 = max(0, min(w, int(round(float(xyxy[2])))))
+                y2 = max(0, min(h, int(round(float(xyxy[3])))))
+                if x2 <= x1 or y2 <= y1:
+                    continue
+
+                class_id = int(cls_raw)
+                class_name = self._class_names.get(class_id, str(class_id))
+                outputs.append(
+                    {
+                        "class_id": class_id,
+                        "class_name": class_name,
+                        "confidence": float(score),
+                        "bbox": (x1, y1, x2, y2),
+                    }
+                )
+
+            return outputs
+
+    def get_model_classes(self) -> dict[int, str]:
+        with self._lock:
+            return dict(self._class_names)
+
+    def get_device_info(self) -> str:
+        with self._lock:
+            if self._device.startswith("cuda"):
+                gpu_name = "CUDA GPU"
+                try:
+                    import torch
+
+                    if torch.cuda.is_available():
+                        gpu_name = torch.cuda.get_device_name(0)
+                except Exception:
+                    pass
+                precision = "FP16" if self._use_fp16 else "FP32"
+                return f"CUDA: {gpu_name} ({precision})"
+            return "CPU (FP32)"
+
+    def unload(self) -> None:
+        with self._lock:
+            if self._model is not None:
+                del self._model
+                self._model = None
+            self._class_names.clear()
+            self._model_path = None
+            gc.collect()
+            try:
+                import torch
+
+                if torch.cuda.is_available():
+                    torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+
+class VisualScannerEngine:
+    """High-level orchestration engine for real-time screen analysis."""
+
+    def __init__(
+        self,
+        config: AppConfig,
+        artifact_registry: ArtifactRegistry | None = None,
+    ) -> None:
+        from artifact_detector import ArtifactDetector
+        from enemy_detector import EnemyDetector
+
+        self.config = config
+        self.registry = artifact_registry or ArtifactRegistry()
+        self.model_wrapper = YOLOModelWrapper(self.config)
+        self.enemy_detector: EnemyDetector = EnemyDetector(
+            self.model_wrapper, self.config
+        )
+        self.artifact_detector: ArtifactDetector = ArtifactDetector(
+            self.model_wrapper, self.registry, self.config
+        )
+        self._lock = threading.RLock()
+        self._last_frame_ts: float = 0.0
+        self._ema_fps: float = 0.0
+
+    def load_model(self, model_path: str | None = None) -> tuple[bool, str]:
+        with self._lock:
+            self.reset_trackers()
+            return self.model_wrapper.load_model(model_path)
+
+    def update_config(self, config: AppConfig) -> None:
+        with self._lock:
+            self.config = config
+            self.model_wrapper.update_config(config)
+            self.enemy_detector.update_config(config)
+            self.artifact_detector.update_config(config)
+
+    def process_frame(
+        self, frame: np.ndarray, capture_ms: float = 0.0
+    ) -> ScanResult:
+        """Run enabled detectors on a BGR frame and return annotated ScanResult."""
+        with self._lock:
+            t_start = time.perf_counter()
+            confirmed_all: list[Detection] = []
+            unconfirmed_total = 0
+
+            if frame is not None and frame.size > 0 and self.model_wrapper.is_loaded:
+                if self.config.detect_enemies:
+                    enemies, unc_e = self.enemy_detector.detect(frame)
+                    confirmed_all.extend(enemies)
+                    unconfirmed_total += unc_e
+
+                if self.config.detect_artifacts:
+                    artifacts, unc_a = self.artifact_detector.detect(frame)
+                    confirmed_all.extend(artifacts)
+                    unconfirmed_total += unc_a
+
+            inference_ms = (time.perf_counter() - t_start) * 1000.0
+            now = time.time()
+
+            if self._last_frame_ts > 0.0:
+                dt = max(now - self._last_frame_ts, 1e-4)
+                inst_fps = 1.0 / dt
+                self._ema_fps = (
+                    inst_fps
+                    if self._ema_fps <= 0.0
+                    else (0.8 * self._ema_fps + 0.2 * inst_fps)
+                )
+            else:
+                total_ms = max(inference_ms + capture_ms, 1.0)
+                self._ema_fps = min(120.0, 1000.0 / total_ms)
+            self._last_frame_ts = now
+
+            annotated = self.draw_annotations(frame, confirmed_all)
+            return ScanResult(
+                frame=annotated,
+                detections=confirmed_all,
+                unconfirmed_count=unconfirmed_total,
+                fps=round(self._ema_fps, 1),
+                inference_ms=round(inference_ms, 2),
+                capture_ms=round(capture_ms, 2),
+                timestamp=now,
+            )
+
+    def _draw_corner_brackets(
+        self,
+        img: np.ndarray,
+        bbox: tuple[int, int, int, int],
+        color: tuple[int, int, int],
+        thickness: int = 2,
+    ) -> None:
+        x1, y1, x2, y2 = bbox
+        bw = max(1, x2 - x1)
+        bh = max(1, y2 - y1)
+        corner = max(6, min(18, int(min(bw, bh) * 0.25)))
+
+        # Subtle full outline
+        cv2.rectangle(img, (x1, y1), (x2, y2), color, 1, cv2.LINE_AA)
+
+        # Top-left
+        cv2.line(img, (x1, y1), (x1 + corner, y1), color, thickness, cv2.LINE_AA)
+        cv2.line(img, (x1, y1), (x1, y1 + corner), color, thickness, cv2.LINE_AA)
+        # Top-right
+        cv2.line(img, (x2, y1), (x2 - corner, y1), color, thickness, cv2.LINE_AA)
+        cv2.line(img, (x2, y1), (x2, y1 + corner), color, thickness, cv2.LINE_AA)
+        # Bottom-left
+        cv2.line(img, (x1, y2), (x1 + corner, y2), color, thickness, cv2.LINE_AA)
+        cv2.line(img, (x1, y2), (x1, y2 - corner), color, thickness, cv2.LINE_AA)
+        # Bottom-right
+        cv2.line(img, (x2, y2), (x2 - corner, y2), color, thickness, cv2.LINE_AA)
+        cv2.line(img, (x2, y2), (x2, y2 - corner), color, thickness, cv2.LINE_AA)
+
+    def _draw_zoom_roi_indicator(self, img: np.ndarray) -> None:
+        h, w = img.shape[:2]
+        ratio = max(0.2, min(0.9, float(self.config.zoom_roi_ratio)))
+        rw = int(w * ratio)
+        rh = int(h * ratio)
+        x1 = (w - rw) // 2
+        y1 = (h - rh) // 2
+        x2 = x1 + rw
+        y2 = y1 + rh
+
+        corner = 16
+        c = ZOOM_ROI_COLOR_BGR
+        # Corner ticks only so the center remains unobstructed
+        cv2.line(img, (x1, y1), (x1 + corner, y1), c, 1, cv2.LINE_AA)
+        cv2.line(img, (x1, y1), (x1, y1 + corner), c, 1, cv2.LINE_AA)
+        cv2.line(img, (x2, y1), (x2 - corner, y1), c, 1, cv2.LINE_AA)
+        cv2.line(img, (x2, y1), (x2, y1 + corner), c, 1, cv2.LINE_AA)
+        cv2.line(img, (x1, y2), (x1 + corner, y2), c, 1, cv2.LINE_AA)
+        cv2.line(img, (x1, y2), (x1, y2 - corner), c, 1, cv2.LINE_AA)
+        cv2.line(img, (x2, y2), (x2 - corner, y2), c, 1, cv2.LINE_AA)
+        cv2.line(img, (x2, y2), (x2, y2 - corner), c, 1, cv2.LINE_AA)
+        cv2.putText(
+            img,
+            f"ZOOM x{self.config.zoom_factor:.1f}",
+            (x1 + 4, max(14, y1 - 5)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            c,
+            1,
+            cv2.LINE_AA,
+        )
+
+    def draw_annotations(
+        self, frame: np.ndarray, detections: list[Detection]
+    ) -> np.ndarray:
+        """Draw tactical HUD bounding boxes, corner brackets, and labels on a frame copy."""
+        if frame is None or frame.size == 0:
+            return np.zeros((1, 1, 3), dtype=np.uint8)
+
+        canvas = frame.copy()
+        h, w = canvas.shape[:2]
+
+        if self.config.enable_zoom_scan:
+            self._draw_zoom_roi_indicator(canvas)
+
+        if not detections:
+            return canvas
+
+        # Prepare labels and draw boxes first via OpenCV
+        label_items: list[tuple[str, tuple[int, int, int, int], tuple[int, int, int]]] = []
+        for det in detections:
+            x1, y1, x2, y2 = det.bbox
+            if det.category == "enemy":
+                color_bgr = ENEMY_COLOR_BGR
+            else:
+                r, g, b = self.registry.get_color(det.class_name)
+                color_bgr = (int(b), int(g), int(r))
+
+            self._draw_corner_brackets(canvas, det.bbox, color_bgr, thickness=2)
+
+            # Small diamond marker for artifacts at top-center
+            if det.category == "artifact":
+                cx = (x1 + x2) // 2
+                cy = max(6, y1 - 2)
+                pts = np.array(
+                    [[cx, cy - 5], [cx + 5, cy], [cx, cy + 5], [cx - 5, cy]],
+                    dtype=np.int32,
+                )
+                cv2.fillPoly(canvas, [pts], color_bgr)
+
+            pct = int(round(det.confidence * 100.0))
+            zoom_tag = " [Z]" if det.source == "zoom" else ""
+            label = f"{det.display_name} {pct}%{zoom_tag}"
+            label_items.append((label, det.bbox, color_bgr))
+
+        # Render crisp Cyrillic-capable label pills via PIL if available
+        font = _get_pil_font(14)
+        if _PIL_AVAILABLE and font is not None:
+            rgb_img = Image.fromarray(cv2.cvtColor(canvas, cv2.COLOR_BGR2RGB))
+            draw = ImageDraw.Draw(rgb_img)
+
+            for label, (x1, y1, x2, y2), color_bgr in label_items:
+                color_rgb = (color_bgr[2], color_bgr[1], color_bgr[0])
+                text_bbox = draw.textbbox((0, 0), label, font=font)
+                tw = text_bbox[2] - text_bbox[0]
+                th = text_bbox[3] - text_bbox[1]
+                pad_x, pad_y = 6, 3
+
+                pill_x1 = max(0, min(w - tw - 2 * pad_x, x1))
+                pill_y2 = y1 - 3
+                pill_y1 = pill_y2 - th - 2 * pad_y
+                if pill_y1 < 0:
+                    pill_y1 = min(h - th - 2 * pad_y, y2 + 3)
+                    pill_y2 = pill_y1 + th + 2 * pad_y
+                pill_x2 = min(w, pill_x1 + tw + 2 * pad_x)
+
+                draw.rectangle(
+                    [pill_x1, pill_y1, pill_x2, pill_y2],
+                    fill=(15, 20, 28),
+                    outline=color_rgb,
+                    width=1,
+                )
+                draw.text(
+                    (pill_x1 + pad_x, pill_y1 + pad_y - 1),
+                    label,
+                    font=font,
+                    fill=(240, 246, 252),
+                )
+
+            canvas = cv2.cvtColor(np.asarray(rgb_img), cv2.COLOR_RGB2BGR)
+        else:
+            for label, (x1, y1, _x2, y2), color_bgr in label_items:
+                ascii_label = label.encode("ascii", errors="ignore").decode("ascii").strip()
+                if not ascii_label:
+                    ascii_label = "TARGET"
+                (tw, th), _ = cv2.getTextSize(
+                    ascii_label, cv2.FONT_HERSHEY_SIMPLEX, 0.48, 1
+                )
+                py1 = max(0, y1 - th - 8)
+                py2 = max(th + 8, y1)
+                px2 = min(w, x1 + tw + 10)
+                cv2.rectangle(canvas, (x1, py1), (px2, py2), (20, 17, 13), -1)
+                cv2.rectangle(canvas, (x1, py1), (px2, py2), color_bgr, 1)
+                cv2.putText(
+                    canvas,
+                    ascii_label,
+                    (x1 + 5, py2 - 4),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.48,
+                    (245, 245, 245),
+                    1,
+                    cv2.LINE_AA,
+                )
+
+        return canvas
+
+    def reset_trackers(self) -> None:
+        with self._lock:
+            self.enemy_detector.reset()
+            self.artifact_detector.reset()
+            self._last_frame_ts = 0.0
+            self._ema_fps = 0.0
+
+    def release(self) -> None:
+        with self._lock:
+            self.reset_trackers()
+            self.model_wrapper.unload()
