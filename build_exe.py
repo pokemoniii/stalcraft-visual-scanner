@@ -13,7 +13,41 @@ SPEC_FILE = PROJECT_DIR / "stalcraft_scanner.spec"
 DIST_DIR = PROJECT_DIR / "dist"
 BUILD_DIR = PROJECT_DIR / "build"
 OUTPUT_EXE = DIST_DIR / "STALCRAFT_Visual_Scanner.exe"
+BUNDLED_MODEL = PROJECT_DIR / "models" / "yolov8n.pt"
+MIN_MODEL_BYTES = 5_000_000
+MODEL_DOWNLOAD_URLS = (
+    "https://github.com/ultralytics/assets/releases/download/v8.4.0/yolov8n.pt",
+    "https://github.com/ultralytics/assets/releases/download/v8.3.0/yolov8n.pt",
+)
 GITHUB_RELEASE_LIMIT_MB = 2000.0
+
+
+def ensure_bundled_model() -> None:
+    """Ensure models/yolov8n.pt exists (>5 MB) so it is bundled inside the .exe."""
+    import urllib.request
+
+    if BUNDLED_MODEL.exists() and BUNDLED_MODEL.stat().st_size >= MIN_MODEL_BYTES:
+        size_mb = BUNDLED_MODEL.stat().st_size / (1024 * 1024)
+        print(f"Bundled model ready: {BUNDLED_MODEL} ({size_mb:.2f} MB)")
+        return
+
+    BUNDLED_MODEL.parent.mkdir(parents=True, exist_ok=True)
+    if BUNDLED_MODEL.exists():
+        BUNDLED_MODEL.unlink()
+
+    for url in MODEL_DOWNLOAD_URLS:
+        try:
+            print(f"Downloading bundled model from {url}...")
+            urllib.request.urlretrieve(url, BUNDLED_MODEL)
+            if BUNDLED_MODEL.exists() and BUNDLED_MODEL.stat().st_size >= MIN_MODEL_BYTES:
+                size_mb = BUNDLED_MODEL.stat().st_size / (1024 * 1024)
+                print(f"Downloaded {BUNDLED_MODEL} ({size_mb:.2f} MB)")
+                return
+        except Exception as exc:
+            print(f"Download failed ({url}): {exc}")
+
+    print(f"ERROR: Could not obtain valid {BUNDLED_MODEL} (>5 MB).")
+    sys.exit(1)
 
 
 def verify_environment() -> tuple[str, bool]:
@@ -93,6 +127,7 @@ def main() -> int:
     args = parser.parse_args()
 
     torch_version, cuda_available = verify_environment()
+    ensure_bundled_model()
     if not args.no_clean:
         clean_build_dirs()
 

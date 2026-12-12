@@ -9,6 +9,15 @@ PROJECT_DIR = Path(SPECPATH).resolve()
 # Collect Ultralytics YAML configs and assets required at runtime
 datas = collect_data_files("ultralytics")
 
+# Bundle base YOLOv8n weights directly inside the .exe for 100% offline startup
+BUNDLED_YOLO = PROJECT_DIR / "models" / "yolov8n.pt"
+if not BUNDLED_YOLO.exists() or BUNDLED_YOLO.stat().st_size < 5_000_000:
+    raise FileNotFoundError(
+        f"Bundled model missing or corrupt: {BUNDLED_YOLO}. "
+        "Download yolov8n.pt (>5 MB) into models/ before running PyInstaller."
+    )
+datas.append((str(BUNDLED_YOLO), "models"))
+
 hiddenimports = [
     # Local application modules
     "config",
