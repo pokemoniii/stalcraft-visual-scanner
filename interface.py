@@ -7,6 +7,7 @@ screen pixels captured via MSS and processed by YOLOv8n + OpenCV.
 from __future__ import annotations
 
 import copy
+import ctypes
 import logging
 import shutil
 import sys
@@ -22,8 +23,19 @@ _CURRENT_DIR = Path(__file__).resolve().parent
 if str(_CURRENT_DIR) not in sys.path:
     sys.path.insert(0, str(_CURRENT_DIR))
 
-from PySide6.QtCore import Qt, QThread, QTimer, Signal
-from PySide6.QtGui import QCloseEvent, QColor, QImage, QPainter, QPixmap
+from PySide6.QtCore import QRect, Qt, QThread, QTimer, Signal
+from PySide6.QtGui import (
+    QCloseEvent,
+    QColor,
+    QFont,
+    QFontMetrics,
+    QGuiApplication,
+    QImage,
+    QPainter,
+    QPen,
+    QPixmap,
+    QShowEvent,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
@@ -613,6 +625,248 @@ class ScannerWorker(QThread):
 
 
 # ---------------------------------------------------------------------------
+# Transparent Click-Through Game Overlay Window
+# ---------------------------------------------------------------------------
+
+_WDA_EXCLUDEFROMCAPTURE = 0x00000011
+
+
+class OverlayWindow(QWidget):
+    """Frameless, click-through, always-on-top transparent HUD overlay.
+
+    Draws confirmed detections directly over the captured monitor (for single-monitor
+    borderless windowed gameplay) while excluding itself from Windows screen capture
+    via ``SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)`` to prevent capture feedback.
+    """
+
+    def __init__(
+        self,
+        artifact_registry: ArtifactRegistry | None = None,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._registry = artifact_registry
+        self._detections: list[Detection] = []
+        self._frame_width: int = 1280
+        self._frame_height: int = 720
+
+        self.setWindowTitle("STALCRAFT X VISUAL SCANNER — Overlay")
+        self.setWindowFlags(
+            Qt.WindowType.FramelessWindowHint
+            | Qt.WindowType.WindowStaysOnTopHint
+            | Qt.WindowType.Tool
+            | Qt.WindowType.WindowTransparentForInput
+        )
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating, True)
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
+
+        self._label_font = QFont("Segoe UI", 10, QFont.Weight.Bold)
+        self._badge_font = QFont("Consolas", 9, QFont.Weight.Bold)
+
+    def _apply_exclude_from_capture(self) -> None:
+        """Exclude this overlay window from MSS/BitBlt capture on Windows 10/11."""
+        if sys.platform != "win32":
+            return
+        try:
+            hwnd = int(self.winId())
+            if hwnd:
+                ctypes.windll.user32.SetWindowDisplayAffinity(
+                    hwnd, _WDA_EXCLUDEFROMCAPTURE
+                )
+        except Exception as exc:
+            logger.debug("SetWindowDisplayAffinity unavailable: %s", exc)
+
+    def showEvent(self, event: QShowEvent) -> None:  # noqa: N802
+        super().showEvent(event)
+        self._apply_exclude_from_capture()
+
+    def set_geometry_from_rect(
+        self, left: int, top: int, width: int, height: int
+    ) -> None:
+        """Position and size the overlay using explicit screen coordinates."""
+        self.setGeometry(
+            int(left),
+            int(top),
+            max(1, int(width)),
+            max(1, int(height)),
+        )
+
+    def set_target_monitor(self, monitor_index: int) -> None:
+        """Position the overlay to cover the selected monitor cleanly across DPI scales."""
+        target_idx = max(0, int(monitor_index))
+
+        # Prefer matching Qt screen geometry directly so Windows DPI scaling stays exact
+        screens = QGuiApplication.screens()
+        if screens:
+            if target_idx == 0:
+                union_rect = screens[0].geometry()
+                for scr in screens[1:]:
+                    union_rect = union_rect.united(scr.geometry())
+                self.setGeometry(union_rect)
+                return
+
+            # Match MSS physical monitor coordinates against Qt screens when possible
+            try:
+                with ScreenCapture(monitor_index=target_idx) as cap:
+                    monitors = cap.list_monitors()
+                matched_mon = next((m for m in monitors if m.index == target_idx), None)
+                if matched_mon is None and monitors:
+                    matched_mon = monitors[0]
+
+                if matched_mon is not None:
+                    for scr in screens:
+                        g = scr.geometry()
+                        dpr = max(0.5, float(scr.devicePixelRatio() or 1.0))
+                        phys_w = int(round(g.width() * dpr))
+                        phys_h = int(round(g.height() * dpr))
+                        phys_x = int(round(g.left() * dpr))
+                        phys_y = int(round(g.top() * dpr))
+                        if (
+                            abs(phys_x - matched_mon.left) <= 8
+                            and abs(phys_y - matched_mon.top) <= 8
+                            and abs(phys_w - matched_mon.width) <= 8
+                            and abs(phys_h - matched_mon.height) <= 8
+                        ):
+                            self.setGeometry(g)
+                            return
+
+                    # Fallback: index-based Qt screen or DPI-adjusted MSS rect
+                    if 1 <= target_idx <= len(screens):
+                        self.setGeometry(screens[target_idx - 1].geometry())
+                        return
+
+                    dpr = max(0.5, float(self.devicePixelRatioF() or 1.0))
+                    self.set_geometry_from_rect(
+                        int(round(matched_mon.left / dpr)),
+                        int(round(matched_mon.top / dpr)),
+                        int(round(matched_mon.width / dpr)),
+                        int(round(matched_mon.height / dpr)),
+                    )
+                    return
+            except Exception as exc:
+                logger.debug("Overlay monitor lookup via MSS failed: %s", exc)
+
+            if 1 <= target_idx <= len(screens):
+                self.setGeometry(screens[target_idx - 1].geometry())
+                return
+            self.setGeometry(screens[0].geometry())
+            return
+
+        # Headless/fallback geometry
+        self.set_geometry_from_rect(0, 0, 1280, 720)
+
+    def update_detections(
+        self,
+        detections: list[Detection],
+        frame_width: int,
+        frame_height: int,
+    ) -> None:
+        """Update detections and schedule repaint."""
+        self._detections = list(detections)
+        self._frame_width = max(1, int(frame_width))
+        self._frame_height = max(1, int(frame_height))
+        self.update()
+
+    def clear(self) -> None:
+        """Clear all drawn detections."""
+        self._detections.clear()
+        self.update()
+
+    def _color_for_detection(self, det: Detection) -> QColor:
+        if det.category == "enemy":
+            return QColor(239, 68, 68)  # crimson #ef4444
+        if self._registry is not None:
+            r, g, b = self._registry.get_color(det.class_name)
+            return QColor(int(r), int(g), int(b))
+        return QColor(34, 197, 94)  # emerald #22c55e
+
+    def paintEvent(self, event: object) -> None:  # noqa: N802
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+
+        w = max(1, self.width())
+        h = max(1, self.height())
+        scale_x = float(w) / float(self._frame_width)
+        scale_y = float(h) / float(self._frame_height)
+
+        # Subtle top-left active indicator pill
+        painter.setFont(self._badge_font)
+        badge_text = "STALCRAFT SCANNER: ON"
+        badge_fm = QFontMetrics(self._badge_font)
+        bw = badge_fm.horizontalAdvance(badge_text) + 18
+        bh = badge_fm.height() + 8
+        badge_rect = QRect(12, 12, bw, bh)
+        painter.setPen(QPen(QColor(56, 189, 248, 210), 1))
+        painter.setBrush(QColor(13, 17, 23, 175))
+        painter.drawRoundedRect(badge_rect, 5, 5)
+        painter.setPen(QColor(34, 197, 94))
+        painter.drawText(badge_rect, Qt.AlignmentFlag.AlignCenter, badge_text)
+
+        if not self._detections:
+            painter.end()
+            return
+
+        painter.setFont(self._label_font)
+        fm = QFontMetrics(self._label_font)
+
+        for det in self._detections:
+            rx1, ry1, rx2, ry2 = det.bbox
+            x1 = max(0, min(w - 1, int(round(rx1 * scale_x))))
+            y1 = max(0, min(h - 1, int(round(ry1 * scale_y))))
+            x2 = max(x1 + 2, min(w, int(round(rx2 * scale_x))))
+            y2 = max(y1 + 2, min(h, int(round(ry2 * scale_y))))
+
+            box_w = x2 - x1
+            box_h = y2 - y1
+            color = self._color_for_detection(det)
+
+            # Thin translucent outer outline
+            outline_color = QColor(color.red(), color.green(), color.blue(), 160)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(outline_color, 1))
+            painter.drawRect(x1, y1, box_w, box_h)
+
+            # Crisp tactical corner brackets
+            corner = max(8, min(22, int(min(box_w, box_h) * 0.25)))
+            painter.setPen(QPen(color, 2.5))
+            # Top-left
+            painter.drawLine(x1, y1, x1 + corner, y1)
+            painter.drawLine(x1, y1, x1, y1 + corner)
+            # Top-right
+            painter.drawLine(x2, y1, x2 - corner, y1)
+            painter.drawLine(x2, y1, x2, y1 + corner)
+            # Bottom-left
+            painter.drawLine(x1, y2, x1 + corner, y2)
+            painter.drawLine(x1, y2, x1, y2 - corner)
+            # Bottom-right
+            painter.drawLine(x2, y2, x2 - corner, y2)
+            painter.drawLine(x2, y2, x2, y2 - corner)
+
+            # Label pill with display_name + confidence %
+            pct = int(round(det.confidence * 100.0))
+            zoom_tag = " [Z]" if det.source == "zoom" else ""
+            label = f"{det.display_name} {pct}%{zoom_tag}"
+            tw = fm.horizontalAdvance(label) + 12
+            th = fm.height() + 6
+
+            pill_x = max(2, min(w - tw - 2, x1))
+            pill_y = y1 - th - 4
+            if pill_y < 2:
+                pill_y = min(h - th - 2, y2 + 4)
+
+            pill_rect = QRect(pill_x, pill_y, tw, th)
+            painter.setPen(QPen(color, 1))
+            painter.setBrush(QColor(13, 17, 23, 210))
+            painter.drawRoundedRect(pill_rect, 4, 4)
+
+            painter.setPen(QColor(240, 246, 252))
+            painter.drawText(pill_rect, Qt.AlignmentFlag.AlignCenter, label)
+
+        painter.end()
+
+
+# ---------------------------------------------------------------------------
 # Main Application Window
 # ---------------------------------------------------------------------------
 
@@ -633,6 +887,7 @@ class MainWindow(QMainWindow):
         self.registry = ArtifactRegistry()
         self._worker: ScannerWorker | None = None
         self._training_dialog: TrainingStudioDialog | None = None
+        self.overlay_window = OverlayWindow(artifact_registry=self.registry)
         self._last_frame_shape: tuple[int, int] = (1280, 720)
         self._is_running: bool = False
 
@@ -776,10 +1031,24 @@ class MainWindow(QMainWindow):
         )
         self.lowlight_checkbox.stateChanged.connect(self._on_settings_changed)
 
+        self.overlay_checkbox = QCheckBox("Оверлей поверх игры (режим 'Окно без рамок')")
+        self.overlay_checkbox.setToolTip(
+            "Прозрачный клик-сквозной HUD поверх монитора с игрой (исключён из захвата экрана)"
+        )
+        self.overlay_checkbox.stateChanged.connect(self._on_overlay_toggled)
+
+        self.overlay_hint_label = QLabel(
+            "Для отображения поверх игры используйте режим «Окно без рамок»"
+        )
+        self.overlay_hint_label.setObjectName("mutedLabel")
+        self.overlay_hint_label.setWordWrap(True)
+
         detect_layout.addWidget(self.enemy_checkbox)
         detect_layout.addWidget(self.artifact_checkbox)
         detect_layout.addWidget(self.zoom_checkbox)
         detect_layout.addWidget(self.lowlight_checkbox)
+        detect_layout.addWidget(self.overlay_checkbox)
+        detect_layout.addWidget(self.overlay_hint_label)
         layout.addWidget(detect_group)
 
         # 3. Sensitivity & FPS Sliders
@@ -1043,6 +1312,7 @@ class MainWindow(QMainWindow):
             self.artifact_checkbox,
             self.zoom_checkbox,
             self.lowlight_checkbox,
+            self.overlay_checkbox,
             self.conf_spin,
             self.conf_slider,
             self.fps_spin,
@@ -1055,6 +1325,7 @@ class MainWindow(QMainWindow):
         self.artifact_checkbox.setChecked(self.config.detect_artifacts)
         self.zoom_checkbox.setChecked(self.config.enable_zoom_scan)
         self.lowlight_checkbox.setChecked(self.config.enable_low_light_enhance)
+        self.overlay_checkbox.setChecked(bool(getattr(self.config, "enable_overlay", True)))
 
         conf_clamped = max(0.10, min(0.95, float(self.config.confidence_threshold)))
         self.conf_spin.setValue(conf_clamped)
@@ -1083,11 +1354,29 @@ class MainWindow(QMainWindow):
         self.config.enable_low_light_enhance = self.lowlight_checkbox.isChecked()
         self._push_config_to_worker()
 
+    def _on_overlay_toggled(self) -> None:
+        self.config.enable_overlay = self.overlay_checkbox.isChecked()
+        if self._is_running:
+            if self.config.enable_overlay:
+                self._show_overlay()
+            else:
+                self._hide_overlay()
+
+    def _show_overlay(self) -> None:
+        self.overlay_window.set_target_monitor(self.config.monitor_index)
+        self.overlay_window.show()
+
+    def _hide_overlay(self) -> None:
+        self.overlay_window.clear()
+        self.overlay_window.hide()
+
     def _on_monitor_changed(self) -> None:
         mon_idx = self.monitor_combo.currentData()
         if mon_idx is not None:
             self.config.monitor_index = int(mon_idx)
             self._push_config_to_worker()
+            if self.overlay_window.isVisible():
+                self.overlay_window.set_target_monitor(self.config.monitor_index)
 
     def _on_conf_slider_changed(self, value: int) -> None:
         conf = round(value / 100.0, 2)
@@ -1150,9 +1439,12 @@ class MainWindow(QMainWindow):
         self._repolish(self.toggle_scan_btn)
 
         self.preview_info_label.setText("Запуск захвата и загрузка модели...")
+        if self.config.enable_overlay:
+            self._show_overlay()
         self._worker.start()
 
     def stop_scanning(self) -> None:
+        self._hide_overlay()
         if self._worker is not None:
             self.toggle_scan_btn.setEnabled(False)
             self._worker.stop()
@@ -1175,6 +1467,7 @@ class MainWindow(QMainWindow):
     def _on_worker_finished(self) -> None:
         if self._is_running:
             self._is_running = False
+            self._hide_overlay()
             self.toggle_scan_btn.setEnabled(True)
             self.toggle_scan_btn.setText("Запустить сканирование")
             self.toggle_scan_btn.setObjectName("startBtn")
@@ -1209,6 +1502,8 @@ class MainWindow(QMainWindow):
         fw, fh = self._last_frame_shape
         self.radar_widget.update_detections(result.detections, fw, fh)
         self._update_detections_table(result.detections)
+        if self.config.enable_overlay and self.overlay_window.isVisible():
+            self.overlay_window.update_detections(result.detections, fw, fh)
 
     def _update_detections_table(self, detections: list[Detection]) -> None:
         sorted_dets = sorted(
@@ -1433,6 +1728,10 @@ class MainWindow(QMainWindow):
             except Exception:
                 pass
         self.stop_scanning()
+        try:
+            self.overlay_window.close()
+        except Exception:
+            pass
         try:
             self.config.save()
         except Exception as exc:

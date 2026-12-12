@@ -139,7 +139,7 @@ class AppConfig:
     device: str = "auto"
     use_fp16: bool = True
     imgsz: int = 640
-    confidence_threshold: float = 0.45
+    confidence_threshold: float = 0.35
     iou_threshold: float = 0.45
     target_fps: int = 30
     detect_enemies: bool = True
@@ -147,7 +147,8 @@ class AppConfig:
     enable_zoom_scan: bool = True
     zoom_factor: float = 2.0
     zoom_roi_ratio: float = 0.45
-    enable_low_light_enhance: bool = True
+    enable_low_light_enhance: bool = False
+    enable_overlay: bool = True
     min_confirm_frames: int = 2
     max_track_age: int = 4
     monitor_index: int = 1
@@ -181,6 +182,7 @@ class AppConfig:
         self.zoom_factor = self._clamp_float(self.zoom_factor, 1.1, 4.0)
         self.zoom_roi_ratio = self._clamp_float(self.zoom_roi_ratio, 0.15, 0.90)
         self.enable_low_light_enhance = bool(self.enable_low_light_enhance)
+        self.enable_overlay = bool(self.enable_overlay)
 
         self.min_confirm_frames = self._clamp_int(self.min_confirm_frames, 1, 10)
         self.max_track_age = self._clamp_int(self.max_track_age, 1, 30)
@@ -239,6 +241,15 @@ class AppConfig:
             cfg = cls()
 
         cfg.validate()
+        if (
+            cfg.model_path.lower().endswith("yolov8n.pt")
+            and (MODELS_DIR / "stalcraft_best.pt").is_file()
+        ):
+            logging.getLogger("stalcraft_scanner").info(
+                "Resetting legacy model_path '%s' to auto-select stalcraft_best.pt.",
+                cfg.model_path,
+            )
+            cfg.model_path = ""
         return cfg
 
     def save(self, path: Path | str | None = None) -> None:
