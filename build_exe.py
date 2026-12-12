@@ -99,6 +99,12 @@ def verify_environment() -> tuple[str, bool]:
         sys.exit(1)
 
     import torch
+    import torchvision
+
+    boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0], [1.0, 1.0, 9.0, 9.0]])
+    scores = torch.tensor([0.9, 0.8])
+    keep = torchvision.ops.nms(boxes, scores, 0.5)
+    print(f"torchvision.ops.nms preflight OK -> keep={keep.tolist()}")
 
     torch_version = getattr(torch, "__version__", "unknown")
     cuda_available = bool(torch.cuda.is_available())

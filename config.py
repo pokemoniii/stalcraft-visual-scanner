@@ -25,7 +25,7 @@ import numpy as np
 # Application Metadata & Directory Paths
 # ---------------------------------------------------------------------------
 
-APP_VERSION: str = "1.0.6"
+APP_VERSION: str = "1.0.7"
 GITHUB_REPO: str = "pokemoniii/stalcraft-visual-scanner"
 
 if getattr(sys, "frozen", False):

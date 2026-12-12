@@ -149,6 +149,19 @@ def run_environment_check(logger: logging.Logger) -> int:
             all_required_ok = False
             _emit(f"  [FAIL] {mod_name}.py ({exc})")
 
+    _emit("\n[Проверка операторов PyTorch / TorchVision]")
+    try:
+        import torch
+        import torchvision
+
+        boxes = torch.tensor([[0.0, 0.0, 10.0, 10.0], [1.0, 1.0, 9.0, 9.0]])
+        scores = torch.tensor([0.9, 0.8])
+        keep = torchvision.ops.nms(boxes, scores, 0.5)
+        _emit(f"  [OK] torchvision.ops.nms -> keep={keep.tolist()}")
+    except Exception as exc:
+        all_required_ok = False
+        _emit(f"  [FAIL] torchvision.ops.nms ({exc})")
+
     _emit("\n[Аппаратные ресурсы]")
     stats = get_system_stats()
     cuda_str = "ДОСТУПНА" if stats.cuda_available else "НЕДОСТУПНА (будет использован CPU)"

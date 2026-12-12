@@ -2,12 +2,19 @@
 """PyInstaller spec for STALCRAFT X VISUAL SCANNER (--onefile Windows GUI)."""
 
 from pathlib import Path
-from PyInstaller.utils.hooks import collect_data_files, collect_submodules
+from PyInstaller.utils.hooks import collect_all, collect_data_files, collect_submodules
 
 PROJECT_DIR = Path(SPECPATH).resolve()
 
 # Collect Ultralytics YAML configs and assets required at runtime
 datas = collect_data_files("ultralytics")
+binaries = []
+
+# Collect full torchvision package including _C_stable.pyd, image_stable.pyd, and DLLs
+# (fixes "operator torchvision::nms does not exist" in frozen .exe)
+tv_datas, tv_binaries, tv_hidden = collect_all("torchvision")
+datas += tv_datas
+binaries += tv_binaries
 
 # Bundle base YOLOv8n + pretrained STALCRAFT: X weights directly inside the .exe
 BUNDLED_YOLO = PROJECT_DIR / "models" / "yolov8n.pt"
@@ -72,6 +79,7 @@ hiddenimports = [
 hiddenimports += collect_submodules("ultralytics.nn.modules")
 hiddenimports += collect_submodules("dxcam")
 hiddenimports += collect_submodules("comtypes")
+hiddenimports += tv_hidden
 
 excludes = [
     # Unused stdlib / test / notebook tooling
@@ -117,7 +125,7 @@ excludes = [
 a = Analysis(
     [str(PROJECT_DIR / "app.py")],
     pathex=[str(PROJECT_DIR)],
-    binaries=[],
+    binaries=binaries,
     datas=datas,
     hiddenimports=hiddenimports,
     hookspath=[],
